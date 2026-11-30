@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Date Modified sorting**: Folders stay above files in either sort direction, with each group ordered by its full modification time.
+- **Windows build signing**: With a trusted signing identity configured, the installer and updater verify Waypane and its bundled native files before replacing the installed build. See [Windows signing setup](scripts/windows-signing.md).
 
 ## [0.24.0] - 2026-11-18
 

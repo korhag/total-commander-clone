@@ -2,6 +2,8 @@
 build/
 dist/
 dist_build/
+dist_build_signed/
+/.waypane-signing.json
 
 # Python
 __pycache__/

@@ -14,6 +14,7 @@ REM (robocopy staging over dist, leaving locked files in place) so the taskbar
 REM shortcut path keeps working. Only prompts interactively if merge also fails.
 REM
 REM Pass debug for a console build (Waypane-debug.exe).
+REM Create .waypane-signing.json for signed builds (see windows-signing.md).
 REM ------------------------------------------------------------
 
 cd /d "%~dp0.."
@@ -46,6 +47,11 @@ goto parse_build_args
 :build_args_done
 if defined BUILD_DEBUG (
     echo [INFO] Debug console build selected.
+)
+
+if not defined BUILD_DEBUG if not exist ".waypane-signing.json" (
+    if exist "%DIST_FINAL%\.waypane-signed" goto :signing_config_missing
+    if exist "%DIST_FINAL%.previous" goto :signing_config_missing
 )
 
 if not exist "%SCRIPT%" (
@@ -97,6 +103,8 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b 1
 )
 
+if not defined BUILD_DEBUG if exist ".waypane-signing.json" goto :build_signed
+
 call :stop_running_app
 
 call :try_clear_staging
@@ -114,6 +122,15 @@ if %ERRORLEVEL% NEQ 0 (
 
 call :promote_build_output
 exit /b %ERRORLEVEL%
+
+:build_signed
+%PYTHON_EXE% %PYTHON_ARGS% "%~dp0build_signed_windows.py"
+exit /b %ERRORLEVEL%
+
+:signing_config_missing
+echo [ERROR] Restore .waypane-signing.json before replacing a signed Waypane build.
+echo         See scripts\windows-signing.md for setup.
+exit /b 1
 
 REM ------------------------------------------------------------
 REM Subroutine: stop_running_app
@@ -186,6 +203,10 @@ if defined BUILD_DEBUG (
     echo [INFO] Logs: %%APPDATA%%\TotalCommanderClone\startup.log and crash.log
     exit /b 0
 )
+
+if exist ".waypane-signing.json" goto :signing_config_missing
+if exist "%DIST_FINAL%\.waypane-signed" goto :signing_config_missing
+if exist "%DIST_FINAL%.previous" goto :signing_config_missing
 
 if exist "%DIST_FINAL%" (
     call :remove_dist_final 6

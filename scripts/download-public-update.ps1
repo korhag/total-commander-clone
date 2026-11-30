@@ -62,8 +62,8 @@ if (-not $srcRoot) {
 
 Write-Host "==> Merging into project (preserving dist, .venv, local git data)..." -ForegroundColor Cyan
 # Exclude build outputs, venv, local git, editor, and machine backups.
-$xd = @(".git", "dist", "dist_build", ".venv", "venv", "__pycache__", ".cursor", "backup", ".idea", ".vscode")
-$xf = @(".git-account.json", ".git-account.pat")
+$xd = @(".git", "dist", "dist_build", "dist_build_signed", ".venv", "venv", "__pycache__", ".cursor", "backup", ".idea", ".vscode")
+$xf = @(".git-account.json", ".git-account.pat", ".waypane-signing.json")
 
 $robolog = Join-Path $tempRoot "robocopy.log"
 $args = @(
