@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import (
     QDialog, QFormLayout, QLineEdit, QDialogButtonBox, QFileDialog,
     QTabWidget, QStackedWidget, QSizePolicy, QToolButton,
 )
-from PyQt5.QtCore import Qt, QUrl, QTimer, QRect, QSize, QEvent, QThread, QSignalBlocker, pyqtSignal
+from PyQt5.QtCore import Qt, QUrl, QTimer, QRect, QSize, QEvent, QThread, QSignalBlocker, QItemSelectionModel, pyqtSignal
 from PyQt5.QtGui import QKeySequence, QDesktopServices, QIcon
 
 from file_panel import (
@@ -1449,6 +1449,8 @@ class FileManagerApp(QMainWindow):
         self._right_panel.activated.connect(lambda: self._setActivePanel(self._right_panel))
         self._left_panel.tableView().clicked.connect(lambda: self._setActivePanel(self._left_panel))
         self._right_panel.tableView().clicked.connect(lambda: self._setActivePanel(self._right_panel))
+        self._left_panel._grid.clicked.connect(lambda: self._setActivePanel(self._left_panel))
+        self._right_panel._grid.clicked.connect(lambda: self._setActivePanel(self._right_panel))
 
         self._left_panel.fileDoubleClicked.connect(self._onFileOpen)
         self._right_panel.fileDoubleClicked.connect(self._onFileOpen)
@@ -1504,6 +1506,11 @@ class FileManagerApp(QMainWindow):
         self._right_panel.tableView().customContextMenuRequested.connect(
             lambda pos: self._showContextMenu(self._right_panel, pos)
         )
+        for panel in (self._left_panel, self._right_panel):
+            panel._grid.setContextMenuPolicy(Qt.CustomContextMenu)
+            panel._grid.customContextMenuRequested.connect(
+                lambda pos, current=panel: self._showContextMenu(current, pos)
+            )
 
         self._applyPaneLayout(self._pane_layout, restore=False)
         self._restoreSidebarState()
@@ -1662,7 +1669,7 @@ class FileManagerApp(QMainWindow):
         if self._active_panel is None or not self._paneIsShown(self._active_panel.panelSide()):
             panel = self._right_panel if layout == "right" else self._left_panel
             self._setActivePanel(panel)
-            panel.tableView().setFocus(Qt.OtherFocusReason)
+            panel.activeItemView().setFocus(Qt.OtherFocusReason)
         self._syncPaneActions()
         self._updateActionAvailability()
 
@@ -2236,7 +2243,7 @@ class FileManagerApp(QMainWindow):
         if focus and focus.isVisible() and focus.isEnabled():
             focus.setFocus()
         else:
-            self._active_panel.tableView().setFocus()
+            self._active_panel.activeItemView().setFocus()
         if accepted and command:
             command["callback"]()
         dialog.deleteLater()
@@ -3077,7 +3084,7 @@ class FileManagerApp(QMainWindow):
         if other is not None:
             self._showFilePanel(other.panelSide())
             self._setActivePanel(other)
-            other.tableView().setFocus()
+            other.activeItemView().setFocus()
 
     # --------------------------------------------------------
     # Clipboard Operations
@@ -3203,7 +3210,7 @@ class FileManagerApp(QMainWindow):
     # --------------------------------------------------------
     def _onSelectAll(self):
         if self._active_panel:
-            self._active_panel.tableView().selectAll()
+            self._active_panel.activeItemView().selectAll()
 
     # --------------------------------------------------------
     # View
@@ -4056,11 +4063,11 @@ class FileManagerApp(QMainWindow):
     # --------------------------------------------------------
     def _showContextMenu(self, panel, pos):
         menu = self._buildContextMenu(panel, pos)
-        menu.exec_(panel.tableView().viewport().mapToGlobal(pos))
+        menu.exec_(panel.activeItemView().viewport().mapToGlobal(pos))
 
     def _buildContextMenu(self, panel, pos):
         self._setActivePanel(panel)
-        table = panel.tableView()
+        table = panel.activeItemView()
         index = table.indexAt(pos)
 
         # Right-click on a row selects it when it is not already part of
@@ -4068,7 +4075,7 @@ class FileManagerApp(QMainWindow):
         if index.isValid():
             sm = table.selectionModel()
             if sm is not None and not sm.isSelected(index):
-                table.selectRow(index.row())
+                sm.setCurrentIndex(index.sibling(index.row(), 0), QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
 
         menu = QMenu(self)
 

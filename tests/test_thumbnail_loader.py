@@ -8,19 +8,22 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QIcon, QImage
+from PyQt5.QtGui import QIcon, QImage, QPixmap
 from PyQt5.QtTest import QSignalSpy
 from PyQt5.QtWidgets import QApplication
 
 from file_panel import FileSystemModel
 from theme import getUiMetrics
 from thumbnail_loader import (
+    THUMBNAIL_MAX_CACHE_BYTES,
     THUMBNAIL_MAX_FILE_BYTES,
     ThumbnailLoader,
     isThumbnailCandidate,
     supportedImageExtensions,
+    _readThumbnail,
 )
 
 
@@ -47,13 +50,13 @@ def _waitForThumbnail(loader):
 # ------------------------------------------------------------
 class TestThumbnailCandidates(unittest.TestCase):
 
-    def test_png_is_a_candidate_and_text_or_huge_files_are_not(self):
+    def test_png_is_a_candidate_and_text_or_invalid_files_are_not(self):
         self.assertIn("png", supportedImageExtensions())
         self.assertTrue(isThumbnailCandidate("photo.PNG", 100))
         self.assertTrue(isThumbnailCandidate(os.path.join("album", "photo.jpg"), 100))
         self.assertFalse(isThumbnailCandidate("notes.txt", 100))
         self.assertFalse(isThumbnailCandidate("photo.png", -1))
-        self.assertFalse(
+        self.assertTrue(
             isThumbnailCandidate("photo.png", THUMBNAIL_MAX_FILE_BYTES + 1)
         )
         self.assertFalse(isThumbnailCandidate("", 100))
@@ -62,6 +65,21 @@ class TestThumbnailCandidates(unittest.TestCase):
         metrics = getUiMetrics(10, 100)
         self.assertGreater(metrics["thumbnail_row_height"], metrics["thumbnail_size"])
         self.assertGreaterEqual(metrics["thumbnail_size"], 32)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Shell provides video previews")
+    def test_large_video_is_a_candidate(self):
+        self.assertTrue(isThumbnailCandidate("clip.MOV", THUMBNAIL_MAX_FILE_BYTES * 4))
+        self.assertFalse(isThumbnailCandidate("clip.mov", -1))
+
+    @unittest.skipUnless(os.name == "nt", "Windows Shell provides video previews")
+    def test_video_uses_shell_preview_and_handles_missing_provider(self):
+        image = QImage(12, 6, QImage.Format_RGB32)
+        image.fill(Qt.blue)
+        with mock.patch("windows_thumbnail.readVideoThumbnail", return_value=image) as read:
+            self.assertEqual(_readThumbnail("clip.mov", 128).pixelColor(1, 1).blue(), 255)
+            read.assert_called_once_with("clip.mov", 128)
+        with mock.patch("windows_thumbnail.readVideoThumbnail", return_value=None):
+            self.assertIsNone(_readThumbnail("unavailable.mov", 128))
 
 
 # ------------------------------------------------------------
@@ -89,8 +107,15 @@ class TestThumbnailLoader(unittest.TestCase):
         icon = self.loader.request(self.path, self.mtime, 32)
         self.assertIsInstance(icon, QIcon)
         self.assertFalse(icon.isNull())
+        self.assertEqual(icon.pixmap(32, 32).toImage().pixelColor(2, 2).red(), 255)
 
         self.assertIsNone(self.loader.request(self.path, self.mtime + 10, 32))
+
+    def test_icon_cache_is_bounded_by_memory(self):
+        icon = QIcon(QPixmap.fromImage(QImage(4, 4, QImage.Format_RGB32)))
+        self.loader._rememberIcon(("first", 0, 4), icon, THUMBNAIL_MAX_CACHE_BYTES - 1)
+        self.loader._rememberIcon(("second", 0, 4), icon, 2)
+        self.assertEqual(list(self.loader._cache), [("second", 0, 4)])
 
 
 # ------------------------------------------------------------

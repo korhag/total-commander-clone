@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **File grid and thumbnails**: Choose Details or Grid for each tab, enable photo and Windows video previews, and select a preview size.
 - **Date Modified format**: Choose more date and time formats in Settings or from the Date Modified column header. Both panes use the saved choice.
 
 ### Fixed

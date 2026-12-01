@@ -120,9 +120,9 @@ from responsive_layout import (
     scaled,
 )
 from PyQt5.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QTableView, QLineEdit,
+    QWidget, QVBoxLayout, QHBoxLayout, QTableView, QListView, QLineEdit,
     QPushButton, QAbstractItemView, QHeaderView, QFrame, QLabel,
-    QStyledItemDelegate, QStyle, QApplication, QComboBox,
+    QStyledItemDelegate, QStyleOptionViewItem, QStyle, QApplication, QComboBox,
     QInputDialog, QMessageBox, QProgressDialog,
     QMenu, QAction, QActionGroup, QCheckBox, QToolButton, QSizePolicy, QStackedWidget,
 )
@@ -544,6 +544,7 @@ class FileSystemModel(QAbstractTableModel):
         size = max(1, int(size))
         if size == self._thumbnail_size:
             return
+        self._thumbnails.cancelPending()
         self._thumbnail_size = size
         if self._show_thumbnails:
             self._emitNameDecorationsChanged()
@@ -1739,6 +1740,106 @@ class FileTableView(QTableView):
 #          focus-lost (cancel), so the caller can handle each
 #          case independently.
 # ============================================================
+class FileGridItemDelegate(QStyledItemDelegate):
+    """Lay out a centered icon above the filename in a fixed-size tile."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.decorationPosition = QStyleOptionViewItem.Top
+        option.decorationAlignment = Qt.AlignHCenter | Qt.AlignVCenter
+        option.displayAlignment = Qt.AlignHCenter | Qt.AlignTop
+        option.textElideMode = Qt.ElideRight
+        option.features |= QStyleOptionViewItem.WrapText
+        if self.parent().renamingRow() == index.row():
+            option.text = ""
+
+    def sizeHint(self, option, index):
+        size = self.parent().gridSize()
+        if size.isValid():
+            return size
+        return super().sizeHint(option, index)
+
+
+class FileGridView(QListView):
+    filesDropped = pyqtSignal(list, str, bool)
+    slowClickRenameRequested = pyqtSignal()
+    emptyAreaPressed = pyqtSignal()
+    panelPressed = pyqtSignal()
+    viewportResized = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._renaming_row = -1
+        self._slow_click_row = -1
+        self._rename_timer = QTimer(self)
+        self._rename_timer.setSingleShot(True)
+        self._rename_timer.timeout.connect(self._renameTimeout)
+        self.setViewMode(QListView.IconMode)
+        self.setMovement(QListView.Static)
+        self.setResizeMode(QListView.Adjust)
+        self.setLayoutMode(QListView.Batched)
+        self.setUniformItemSizes(True)
+        self.setWordWrap(True)
+        self.setTextElideMode(Qt.ElideRight)
+        self.setItemDelegate(FileGridItemDelegate(self))
+        self.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.setDragEnabled(True)
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DragDrop)
+        self.setDefaultDropAction(Qt.MoveAction)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.viewportResized.emit()
+
+    def renamingRow(self):
+        return self._renaming_row
+
+    def setRenamingRow(self, row):
+        self._renaming_row = row
+        self.viewport().update()
+
+    def cancelPendingRename(self):
+        self._rename_timer.stop()
+        self._slow_click_row = -1
+
+    def _renameTimeout(self):
+        selected = self.selectionModel().selectedRows()
+        if len(selected) == 1 and selected[0].row() == self._slow_click_row:
+            self.slowClickRenameRequested.emit()
+        self._slow_click_row = -1
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            index = self.indexAt(event.pos())
+            selected = self.selectionModel().selectedRows()
+            if index.isValid() and len(selected) == 1 and selected[0].row() == index.row():
+                self._slow_click_row = index.row()
+                self._rename_timer.start(600)
+            else:
+                self.cancelPendingRename()
+        super().mousePressEvent(event)
+        if event.button() == Qt.LeftButton:
+            self.panelPressed.emit()
+            if not self.indexAt(event.pos()).isValid():
+                self.emptyAreaPressed.emit()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() & Qt.LeftButton:
+            self.cancelPendingRename()
+        super().mouseMoveEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        self.cancelPendingRename()
+        super().mouseDoubleClickEvent(event)
+
+    _resolveDropIsCopy = FileTableView._resolveDropIsCopy
+    dragEnterEvent = FileTableView.dragEnterEvent
+    dragMoveEvent = FileTableView.dragMoveEvent
+    dropEvent = FileTableView.dropEvent
+
+
 class _RenameLineEdit(QLineEdit):
 
     enterPressed = pyqtSignal()
@@ -2206,17 +2307,14 @@ class FilePanel(QWidget):
             self._btn_filter_options.setIconSize(QSize(NAV_ICON_SIZE, NAV_ICON_SIZE))
             self._btn_filter_options.setText("Filter settings")
 
-        self._btn_thumbnails = QPushButton("Thumbnails")
+        self._btn_thumbnails = QPushButton("View")
         self._btn_thumbnails.setObjectName("thumbnailButton")
         self._btn_thumbnails.setCheckable(True)
         self._btn_thumbnails.setFixedHeight(NAV_BAR_HEIGHT)
         self._btn_thumbnails.setAutoDefault(False)
         self._btn_thumbnails.setDefault(False)
         self._btn_thumbnails.setToolTip(
-            "Thumbnails\n\n"
-            "Show a small preview of image files in the Name column. "
-            "Folders and other files keep their normal icon. "
-            "This choice is saved for this panel."
+            "View\n\nChoose Details or Grid, thumbnail previews, size, and sorting."
         )
         thumb_icon = QIcon.fromTheme("image-x-generic")
         if thumb_icon.isNull():
@@ -2225,7 +2323,7 @@ class FilePanel(QWidget):
             self._thumb_icon_set = True
             self._btn_thumbnails.setIcon(thumb_icon)
             self._btn_thumbnails.setIconSize(QSize(NAV_ICON_SIZE, NAV_ICON_SIZE))
-        self._btn_thumbnails.setAccessibleName("Thumbnails")
+        self._btn_thumbnails.setAccessibleName("View")
         self._btn_thumbnails.toggled.connect(self._onThumbnailsToggled)
 
         self._btn_overflow = QToolButton()
@@ -2335,12 +2433,22 @@ class FilePanel(QWidget):
         self._table = FileTableView(self)
         self._table.setObjectName("panelFileTable")
         self._table.setModel(self._proxy_model)
+        self._grid = FileGridView(self)
+        self._grid.setObjectName("panelFileGrid")
+        self._grid.setModel(self._proxy_model)
+        self._grid.setModelColumn(0)
+        self._grid.setSelectionModel(self._table.selectionModel())
+        self._view_layout = "details"
+        self._preview_size = "medium"
+        self._file_views = QStackedWidget(self)
+        self._file_views.addWidget(self._table)
+        self._file_views.addWidget(self._grid)
         self._empty_widget = QWidget(self._table.viewport())
         self._empty_widget.setObjectName("fileListEmptyState")
         self._empty_widget.setContextMenuPolicy(Qt.CustomContextMenu)
         self._empty_widget.customContextMenuRequested.connect(
-            lambda point: self._table.customContextMenuRequested.emit(
-                self._empty_widget.mapTo(self._table.viewport(), point)
+            lambda point: self.activeItemView().customContextMenuRequested.emit(
+                self._empty_widget.mapTo(self.activeItemView().viewport(), point)
             )
         )
         empty_layout = QVBoxLayout(self._empty_widget)
@@ -2360,13 +2468,14 @@ class FilePanel(QWidget):
 
         self._table.setItemDelegate(FileTableItemDelegate(self._table))
         self._table.sortByColumn(0, Qt.AscendingOrder)
+        self._createViewMenu()
         self._header_section_mins = []
         self._refreshHeaderSectionMinimums()
         hdr = self._table.horizontalHeader()
         hdr.setContextMenuPolicy(Qt.CustomContextMenu)
         hdr.customContextMenuRequested.connect(self._onTableHeaderContextMenu)
 
-        layout.addWidget(self._table, 1)
+        layout.addWidget(self._file_views, 1)
 
         # --- Status label ---
         self._status_label = QLabel("0 items")
@@ -2526,10 +2635,10 @@ class FilePanel(QWidget):
         self._btn_clear_filter.setText("\u2715 Clear" if wide else "\u2715")
         if wide:
             self._btn_filter_options.setText("Filter settings")
-            self._btn_thumbnails.setText("Thumbnails")
+            self._btn_thumbnails.setText("View")
         else:
             self._btn_filter_options.setText("Filter")
-            self._btn_thumbnails.setText("" if self._thumb_icon_set else "Img")
+            self._btn_thumbnails.setText("View")
         floor = FILTER_MIN_WIDTH_WIDE if wide else FILTER_MIN_WIDTH_COMPACT
         scale = float(getattr(self, "_layout_scale", 1.0) or 1.0)
         self._filter_edit.setMinimumWidth(scaled(floor, scale))
@@ -2593,11 +2702,20 @@ class FilePanel(QWidget):
     def _applyRowMetrics(self):
         metrics = getattr(self, "_ui_metrics", None)
         if not metrics:
-            return
+            from theme import getUiMetrics
+            metrics = getUiMetrics(10, 100)
+        sizes = {"small": (32, 48), "medium": (48, 96),
+                 "large": (96, 160), "extra_large": (160, 256)}
+        detail_size, grid_size = sizes[self._preview_size]
+        scale = float(metrics.get("layout_scale", 1.0))
+        detail_size = max(16, round(detail_size * scale))
+        grid_size = max(24, round(grid_size * scale))
+        self._grid.setIconSize(QSize(grid_size, grid_size))
+        self._grid.setGridSize(QSize(grid_size + 36, grid_size + self._grid.fontMetrics().height() * 2 + 20))
         if self._source_model.showThumbnails():
-            row_h = metrics["thumbnail_row_height"]
-            icon = metrics["thumbnail_size"]
-            self._source_model.setThumbnailSize(icon)
+            icon = detail_size
+            row_h = icon + 6
+            self._source_model.setThumbnailSize(grid_size if self._view_layout == "grid" else detail_size)
         else:
             row_h = metrics["table_row_height"]
             icon = metrics.get("table_icon_size", 16)
@@ -2608,6 +2726,88 @@ class FilePanel(QWidget):
             if vh.sectionSize(row) != row_h:
                 vh.resizeSection(row, row_h)
         self._table.setIconSize(QSize(icon, icon))
+
+    def _createViewMenu(self):
+        menu = QMenu(self._btn_thumbnails)
+        layout_group = QActionGroup(menu)
+        layout_group.setExclusive(True)
+        self._layout_actions = {}
+        for value, label in (("details", "Details"), ("grid", "Grid")):
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            layout_group.addAction(action)
+            action.triggered.connect(lambda checked, item=value: self.setViewLayout(item))
+            self._layout_actions[value] = action
+        menu.addSeparator()
+        self._view_thumbnails = menu.addAction("Thumbnails")
+        self._view_thumbnails.setCheckable(True)
+        self._view_thumbnails.toggled.connect(self._onThumbnailsToggled)
+        size_menu = menu.addMenu("Size")
+        size_group = QActionGroup(menu)
+        size_group.setExclusive(True)
+        self._size_actions = {}
+        for value, label in (("small", "Small"), ("medium", "Medium"),
+                             ("large", "Large"), ("extra_large", "Extra Large")):
+            action = size_menu.addAction(label)
+            action.setCheckable(True)
+            size_group.addAction(action)
+            action.triggered.connect(lambda checked, item=value: self.setPreviewSize(item))
+            self._size_actions[value] = action
+        sort_menu = menu.addMenu("Sort by")
+        for col, label in enumerate(("Name", "Size", "Type", "Date Modified")):
+            action = sort_menu.addAction(label)
+            action.triggered.connect(lambda checked, column=col: self._sortGrid(column))
+        sort_menu.addSeparator()
+        for label, order in (("Ascending", Qt.AscendingOrder), ("Descending", Qt.DescendingOrder)):
+            action = sort_menu.addAction(label)
+            action.triggered.connect(lambda checked, direction=order: self._sortGrid(None, direction))
+        menu.aboutToShow.connect(self._syncViewMenu)
+        self._btn_thumbnails.setMenu(menu)
+        self._overflow_menu.addMenu(menu).setText("View")
+        self._view_menu = menu
+        self._syncViewMenu()
+
+    def _sortGrid(self, column=None, order=None):
+        header = self._table.horizontalHeader()
+        self._table.sortByColumn(header.sortIndicatorSection() if column is None else column,
+                                 header.sortIndicatorOrder() if order is None else order)
+
+    def _syncViewMenu(self):
+        self._layout_actions[self._view_layout].setChecked(True)
+        self._size_actions[self._preview_size].setChecked(True)
+        self._view_thumbnails.blockSignals(True)
+        self._view_thumbnails.setChecked(self._source_model.showThumbnails())
+        self._view_thumbnails.blockSignals(False)
+
+    def activeItemView(self):
+        return self._grid if self._view_layout == "grid" else self._table
+
+    def setViewLayout(self, layout, persist=True):
+        if layout not in ("details", "grid"):
+            layout = "details"
+        if self.isRenaming():
+            self._commitRename()
+        self.activeItemView().cancelPendingRename()
+        self._view_layout = layout
+        current = self._table.selectionModel().currentIndex()
+        if current.isValid():
+            self._table.selectionModel().setCurrentIndex(current.sibling(current.row(), 0), QItemSelectionModel.NoUpdate)
+        view = self.activeItemView()
+        self._file_views.setCurrentWidget(view)
+        self._empty_widget.setParent(view.viewport())
+        self._updateFilterUi()
+        self._applyRowMetrics()
+        self._syncViewMenu()
+        if persist:
+            self._persistShowThumbnails()
+        view.setFocus()
+
+    def setPreviewSize(self, size, persist=True):
+        self._preview_size = size if size in ("small", "medium", "large", "extra_large") else "medium"
+        self._applyRowMetrics()
+        self._syncViewMenu()
+        if persist:
+            self._persistShowThumbnails()
 
     # --------------------------------------------------------
     # Method: setShowThumbnails
@@ -2622,9 +2822,6 @@ class FilePanel(QWidget):
         self._btn_thumbnails.blockSignals(True)
         self._btn_thumbnails.setChecked(enabled)
         self._btn_thumbnails.blockSignals(False)
-        metrics = getattr(self, "_ui_metrics", None)
-        if enabled and metrics:
-            self._source_model.setThumbnailSize(metrics["thumbnail_size"])
         self._source_model.setShowThumbnails(enabled)
         self._applyRowMetrics()
         if persist:
@@ -2651,6 +2848,8 @@ class FilePanel(QWidget):
             return
         current = dict(self._settings_manager.getPanelState(self._panel_side))
         current["show_thumbnails"] = self._source_model.showThumbnails()
+        current["view_layout"] = self._view_layout
+        current["preview_size"] = self._preview_size
         self._settings_manager.setPanelState(self._panel_side, current)
         self._settings_manager.saveSettings()
 
@@ -3069,6 +3268,12 @@ class FilePanel(QWidget):
         self._table.panelPressed.connect(self.activated.emit)
         self._table.slowClickRenameRequested.connect(self.startRename)
         self._table.emptyAreaPressed.connect(self.activated.emit)
+        self._grid.doubleClicked.connect(self._onItemDoubleClicked)
+        self._grid.filesDropped.connect(self._onFilesDropped)
+        self._grid.panelPressed.connect(self.activated.emit)
+        self._grid.slowClickRenameRequested.connect(self.startRename)
+        self._grid.emptyAreaPressed.connect(self.activated.emit)
+        self._grid.viewportResized.connect(self._positionEmptyState)
 
         selection_model = self._table.selectionModel()
         if selection_model:
@@ -3127,6 +3332,7 @@ class FilePanel(QWidget):
             self._drive_arrow,
             self._table.horizontalHeader(),
             self._table,
+            self._grid,
         ]
 
         combo_line_edit = self._drive_combo.lineEdit()
@@ -3142,8 +3348,8 @@ class FilePanel(QWidget):
     #          opening a folder so the list starts at the top.
     # --------------------------------------------------------
     def _scrollFileTableToTop(self):
-        self._table.scrollToTop()
-        hbar = self._table.horizontalScrollBar()
+        self.activeItemView().scrollToTop()
+        hbar = self.activeItemView().horizontalScrollBar()
         if hbar is not None:
             hbar.setValue(0)
 
@@ -3166,14 +3372,14 @@ class FilePanel(QWidget):
         row = self._rowForFocusPath(self._focus_after_load, count)
         self._focus_after_load = None
         index = proxy.index(row, 0)
-        self._table.setCurrentIndex(index)
+        self.activeItemView().setCurrentIndex(index)
         selection = self._table.selectionModel()
         if selection is not None:
             selection.select(
                 index,
                 QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows,
             )
-        self._table.scrollTo(index)
+        self.activeItemView().scrollTo(index)
 
     # --------------------------------------------------------
     # Method: _rowForFocusPath
@@ -3219,7 +3425,7 @@ class FilePanel(QWidget):
 
         if self.isRenaming():
             self._commitRename()
-        self._table.cancelPendingRename()
+        self.activeItemView().cancelPendingRename()
 
         if add_to_history:
             if self._history_index >= 0 and self._history_index < len(self._history) - 1:
@@ -3246,7 +3452,7 @@ class FilePanel(QWidget):
             return True
         self._scroll_to_top_when_loaded = False
         self._placeCursorAfterLoad()
-        if self._table.currentIndex().row() <= 0:
+        if self.activeItemView().currentIndex().row() <= 0:
             QTimer.singleShot(0, self._scrollFileTableToTop)
         return True
 
@@ -3264,8 +3470,8 @@ class FilePanel(QWidget):
                 return
             self._pending_reselect = self.selectedPaths()
             self._pending_scroll = (
-                self._table.horizontalScrollBar().value(),
-                self._table.verticalScrollBar().value(),
+                self.activeItemView().horizontalScrollBar().value(),
+                self.activeItemView().verticalScrollBar().value(),
             )
             # Invalidate cache when the user explicitly forces a rescan.
             if force_rescan and self._source_model.isRecursive():
@@ -3676,8 +3882,8 @@ class FilePanel(QWidget):
         selected = self._table.selectionModel().selectedRows()
         if selected:
             current = selected[0].row()
-        elif self._table.currentIndex().isValid():
-            current = self._table.currentIndex().row()
+        elif self.activeItemView().currentIndex().isValid():
+            current = self.activeItemView().currentIndex().row()
 
         if current < 0:
             row = 0 if step > 0 else count - 1
@@ -3688,8 +3894,11 @@ class FilePanel(QWidget):
             source_index = proxy.mapToSource(proxy.index(row, 0))
             entry = self._source_model.entryAt(source_index.row())
             if entry and not entry.get("is_dir"):
-                self._table.selectRow(row)
-                self._table.scrollTo(proxy.index(row, 0))
+                index = proxy.index(row, 0)
+                self._table.selectionModel().setCurrentIndex(
+                    index, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows
+                )
+                self.activeItemView().scrollTo(proxy.index(row, 0))
                 return entry
             row += step
         return None
@@ -3778,7 +3987,7 @@ class FilePanel(QWidget):
         self._updateFrameStyle()
         if not active:
             self._showBreadcrumbs()
-            self._table.cancelPendingRename()
+            self.activeItemView().cancelPendingRename()
             if self.isRenaming():
                 self._commitRename()
 
@@ -3833,18 +4042,21 @@ class FilePanel(QWidget):
         self._rename_old_name = entry["name"]
         self._rename_old_full_path = entry["full_path"]
 
-        self._table.setRenamingRow(proxy_index.row())
+        self.activeItemView().setRenamingRow(proxy_index.row())
 
-        self._rename_edit = _RenameLineEdit(self._table.viewport())
+        self._rename_edit = _RenameLineEdit(self.activeItemView().viewport())
         self._rename_edit.setObjectName("panelRenameEdit")
         self._rename_edit.setAttribute(Qt.WA_StyledBackground, True)
-        self._table.scrollTo(name_index)
-        rect = self._table.visualRect(name_index)
-        icon_offset = 28
-        self._rename_edit.setGeometry(
-            rect.x() + icon_offset, rect.y(),
-            rect.width() - icon_offset, rect.height()
-        )
+        self.activeItemView().scrollTo(name_index)
+        rect = self.activeItemView().visualRect(name_index)
+        if self._view_layout == "grid":
+            height = self._grid.fontMetrics().height() * 2 + 8
+            self._rename_edit.setGeometry(rect.x(), rect.bottom() - height + 1, rect.width(), height)
+        else:
+            icon_offset = 28
+            self._rename_edit.setGeometry(
+                rect.x() + icon_offset, rect.y(), rect.width() - icon_offset, rect.height()
+            )
         self._rename_edit.setText(entry["name"])
 
         name_part = os.path.basename(entry["name"])
@@ -3940,7 +4152,7 @@ class FilePanel(QWidget):
             self._rename_edit.hide()
             self._rename_edit.deleteLater()
             self._rename_edit = None
-        self._table.setRenamingRow(-1)
+        self.activeItemView().setRenamingRow(-1)
         self.renameStateChanged.emit()
         if self._auto_refresh_deferred:
             self._auto_refresh_timer.start()
@@ -3969,6 +4181,8 @@ class FilePanel(QWidget):
             "filter_include_subfolders": self._source_model.isRecursive(),
             "filter_advanced": self._proxy_model.filterSpec().to_dict(),
             "show_thumbnails": self._source_model.showThumbnails(),
+            "view_layout": self._view_layout,
+            "preview_size": self._preview_size,
         }
 
     def _historyIndexFromState(self, data, current):
@@ -3998,6 +4212,8 @@ class FilePanel(QWidget):
 
     def restoreHistoryData(self, data):
         self._showBreadcrumbs()
+        self.setPreviewSize(data.get("preview_size", "medium"), persist=False)
+        self.setViewLayout(data.get("view_layout", "details"), persist=False)
         history = data.get("history", [])
         self._history = history if isinstance(history, list) else []
         self._source_model.setRecursive(
@@ -4074,6 +4290,7 @@ class FilePanel(QWidget):
             self._drive_arrow,
             self._table.horizontalHeader(),
             self._table,
+            self._grid,
             self._drive_combo.lineEdit(),
         ):
             self.activated.emit()
@@ -4082,15 +4299,15 @@ class FilePanel(QWidget):
             QTimer.singleShot(0, self._restoreBreadcrumbsAfterFocus)
         if obj is self._path_edit and event.type() == QEvent.KeyPress and event.key() == Qt.Key_Escape:
             self._showBreadcrumbs()
-            self._table.setFocus()
+            self.activeItemView().setFocus()
             return True
         if event.type() == QEvent.KeyPress and obj in (self._path_edit, self._filter_edit):
             if event.key() == Qt.Key_Up:
-                self._table.setFocus()
+                self.activeItemView().setFocus()
                 self._moveFileSelection(-1)
                 return True
             if event.key() == Qt.Key_Down:
-                self._table.setFocus()
+                self.activeItemView().setFocus()
                 self._moveFileSelection(1)
                 return True
 
@@ -4117,7 +4334,7 @@ class FilePanel(QWidget):
         row_count = model.rowCount()
         if row_count == 0:
             return
-        current = self._table.currentIndex()
+        current = self.activeItemView().currentIndex()
         if current.isValid():
             new_row = max(0, min(row_count - 1, current.row() + direction))
         elif direction < 0:
@@ -4125,12 +4342,12 @@ class FilePanel(QWidget):
         else:
             new_row = 0
         new_index = model.index(new_row, 0)
-        self._table.setCurrentIndex(new_index)
+        self.activeItemView().setCurrentIndex(new_index)
         self._table.selectionModel().select(
             new_index,
             QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows
         )
-        self._table.scrollTo(new_index, QAbstractItemView.PositionAtCenter)
+        self.activeItemView().scrollTo(new_index, QAbstractItemView.PositionAtCenter)
 
     # --------------------------------------------------------
     # Internal Slots
@@ -4156,7 +4373,7 @@ class FilePanel(QWidget):
             self._path_error = f"Folder not found: {target}"
             self._status_label.setText(self._path_error)
         else:
-            self._table.setFocus()
+            self.activeItemView().setFocus()
 
     def showAncestorMenu(self):
         self.activated.emit()
@@ -4166,7 +4383,7 @@ class FilePanel(QWidget):
 
     def _onPathEdited(self):
         if self.commitPath():
-            self._table.setFocus()
+            self.activeItemView().setFocus()
         else:
             self._path_edit.selectAll()
 
@@ -4652,7 +4869,7 @@ class FilePanel(QWidget):
     def _positionEmptyState(self):
         if not hasattr(self, "_empty_widget"):
             return
-        viewport = self._table.viewport().rect()
+        viewport = self.activeItemView().viewport().rect()
         width = min(320, max(1, viewport.width() - 12))
         self._empty_widget.resize(width, self._empty_widget.sizeHint().height())
         self._empty_widget.move((viewport.width() - width) // 2,
@@ -4664,7 +4881,7 @@ class FilePanel(QWidget):
             self.clearFilter()
         else:
             self.refresh(force_rescan=True)
-        self._table.setFocus()
+        self.activeItemView().setFocus()
 
     def _updateFilterUi(self):
         active = self._hasActiveFilter()
@@ -4688,7 +4905,7 @@ class FilePanel(QWidget):
             else:
                 message = "This folder is empty"
         if self._empty_action.hasFocus() and (not message or not action):
-            self._table.setFocus()
+            self.activeItemView().setFocus()
         self._empty_label.setText(message)
         self._empty_detail.setText(detail)
         self._empty_detail.setVisible(bool(detail))
@@ -4927,7 +5144,7 @@ class FilePanel(QWidget):
         if self._scroll_to_top_when_loaded:
             self._scroll_to_top_when_loaded = False
             self._placeCursorAfterLoad()
-            if self._table.currentIndex().row() <= 0:
+            if self.activeItemView().currentIndex().row() <= 0:
                 QTimer.singleShot(0, self._scrollFileTableToTop)
         self._updateStatusLabel()
         self.listingFinished.emit()
@@ -4947,8 +5164,8 @@ class FilePanel(QWidget):
         if scroll is None:
             return
         def restoreScroll():
-            self._table.horizontalScrollBar().setValue(scroll[0])
-            self._table.verticalScrollBar().setValue(scroll[1])
+            self.activeItemView().horizontalScrollBar().setValue(scroll[0])
+            self.activeItemView().verticalScrollBar().setValue(scroll[1])
 
         restoreScroll()
         QTimer.singleShot(0, restoreScroll)

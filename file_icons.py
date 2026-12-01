@@ -34,7 +34,7 @@ _STRIP_CELLS = (
     ("file", 1923, 2124),
 )
 
-_ICON_PX = 64
+_ICON_PX = 256
 _DEFAULT_ACCENT = "#89b4fa"
 
 _EXTENSIONS = {
@@ -231,6 +231,7 @@ def _drawFolder(color_hex):
     image.fill(0)
     painter = QPainter(image)
     painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.scale(_ICON_PX / 64, _ICON_PX / 64)
     painter.setPen(Qt.NoPen)
     painter.setBrush(_darken(color, 0.78))
     painter.drawRoundedRect(QRectF(8, 14, 28, 16), 3, 3)
@@ -270,6 +271,7 @@ def _drawPlainPage():
     image.fill(0)
     painter = QPainter(image)
     painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.scale(_ICON_PX / 64, _ICON_PX / 64)
     painter.setPen(Qt.NoPen)
     painter.setBrush(QColor("#d5dae3"))
     painter.drawRoundedRect(QRectF(14, 8, 36, 48), 3, 3)

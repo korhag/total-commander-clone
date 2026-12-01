@@ -1,8 +1,8 @@
 """
 Waypane - Image thumbnail loader
 
-Loads small previews for image files Qt can read. Decoding runs on a
-background pool so a folder of photos does not freeze the file list.
+Loads image and Windows video previews on a background pool so a folder
+of media does not freeze the file list.
 QImage is produced off the UI thread; QPixmap and QIcon are built on
 the UI thread.
 """
@@ -22,8 +22,13 @@ logger = logging.getLogger(__name__)
 # Limits. Kept here so tests and the file panel share one policy.
 # ------------------------------------------------------------
 THUMBNAIL_MAX_CACHE_ENTRIES = 400
-THUMBNAIL_MAX_FILE_BYTES = 64 * 1024 * 1024
+THUMBNAIL_MAX_CACHE_BYTES = 32 * 1024 * 1024
+# Protect against unexpectedly large decoded images. File byte size alone
+# does not indicate how much memory an image will need.
+THUMBNAIL_MAX_IMAGE_PIXELS = 100_000_000
+THUMBNAIL_MAX_FILE_BYTES = 64 * 1024 * 1024  # Kept for existing callers.
 THUMBNAIL_THREAD_COUNT = 2
+VIDEO_EXTENSIONS = frozenset({".mov", ".mp4", ".m4v", ".avi", ".wmv", ".mkv", ".webm", ".mpg", ".mpeg", ".3gp"})
 
 _supported_extensions = None
 
@@ -69,15 +74,18 @@ def isImageFileName(name):
 
 # ------------------------------------------------------------
 # Function: isThumbnailCandidate
-# Purpose: True when this file is an image small enough to preview.
+# Purpose: True for supported images and Windows video files.
 # Input: name (str) - file name or relative path.
 #        size (int) - size in bytes; folders use a negative size.
 # ------------------------------------------------------------
 def isThumbnailCandidate(name, size):
     if not isinstance(size, int) or isinstance(size, bool):
         return False
-    if size < 0 or size > THUMBNAIL_MAX_FILE_BYTES:
+    if size < 0 or not isinstance(name, str):
         return False
+    extension = os.path.splitext(name)[1].lower()
+    if os.name == "nt" and extension in VIDEO_EXTENSIONS:
+        return True
     return isImageFileName(name)
 
 
@@ -100,6 +108,10 @@ def _readScaledImage(path, size):
         reader = QImageReader(path)
         reader.setAutoTransform(True)
         dimensions = reader.size()
+        if (dimensions.isValid()
+                and dimensions.width() * dimensions.height() > THUMBNAIL_MAX_IMAGE_PIXELS):
+            logger.debug("Thumbnail image dimensions exceed limit for %s", path)
+            return None
         if (
             dimensions.isValid()
             and dimensions.width() > 0
@@ -136,6 +148,17 @@ def _readScaledImage(path, size):
         return None
 
 
+def _readThumbnail(path, size):
+    if os.name == "nt" and os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS:
+        try:
+            from windows_thumbnail import readVideoThumbnail
+            return readVideoThumbnail(path, size)
+        except Exception:
+            logger.exception("Video thumbnail decode failed for %s", path)
+            return None
+    return _readScaledImage(path, size)
+
+
 # ------------------------------------------------------------
 # Class: _ThumbnailTask
 # Purpose: One background decode. The result is handed back to the
@@ -151,7 +174,7 @@ class _ThumbnailTask(QRunnable):
         self._generation = generation
 
     def run(self):
-        image = _readScaledImage(self._path, self._key[2])
+        image = _readThumbnail(self._path, self._key[2])
         try:
             self._loader._publishFromWorker(self._key, self._generation, image)
         except RuntimeError:
@@ -176,6 +199,8 @@ class ThumbnailLoader(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._cache = OrderedDict()
+        self._cache_costs = {}
+        self._cache_bytes = 0
         self._failed = OrderedDict()
         self._inflight = set()
         self._pending = {}
@@ -252,7 +277,7 @@ class ThumbnailLoader(QObject):
             if icon is None:
                 self._rememberFailure(key)
                 continue
-            self._rememberIcon(key, icon)
+            self._rememberIcon(key, icon, image.width() * image.height() * 4)
             self.thumbnailReady.emit(key[0])
 
     def _iconFromImage(self, image):
@@ -263,12 +288,17 @@ class ThumbnailLoader(QObject):
             return None
         return QIcon(pixmap)
 
-    def _rememberIcon(self, key, icon):
+    def _rememberIcon(self, key, icon, byte_cost):
         self._failed.pop(key, None)
+        self._cache_bytes -= self._cache_costs.pop(key, 0)
         self._cache[key] = icon
+        self._cache_costs[key] = byte_cost
+        self._cache_bytes += byte_cost
         self._cache.move_to_end(key)
-        while len(self._cache) > THUMBNAIL_MAX_CACHE_ENTRIES:
-            self._cache.popitem(last=False)
+        while (len(self._cache) > THUMBNAIL_MAX_CACHE_ENTRIES
+               or self._cache_bytes > THUMBNAIL_MAX_CACHE_BYTES):
+            old_key, _ = self._cache.popitem(last=False)
+            self._cache_bytes -= self._cache_costs.pop(old_key)
 
     def _rememberFailure(self, key):
         self._failed[key] = True

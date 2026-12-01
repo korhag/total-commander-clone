@@ -83,16 +83,16 @@ class TestFilePanelResponsive(unittest.TestCase):
         self.assertFalse(self.panel._btn_new_folder.isHidden())
         self.assertTrue(self.panel._btn_overflow.isHidden())
         self.assertEqual(self.panel._btn_filter_options.text(), "Filter settings")
-        self.assertEqual(self.panel._btn_thumbnails.text(), "Thumbnails")
+        self.assertEqual(self.panel._btn_thumbnails.text(), "View")
         self.assertTrue(self.panel._drive_line_edit.alignment() & Qt.AlignLeft)
         self.assertFalse(self.panel._btn_favorite.isHidden())
 
-    def test_compact_row_is_icon_only(self):
+    def test_compact_row_keeps_view_menu(self):
         self._setWidth(500)
         self.assertFalse(self.panel._btn_home.isHidden())
         self.assertTrue(self.panel._btn_overflow.isHidden())
         self.assertEqual(self.panel._btn_filter_options.text(), "Filter")
-        self.assertNotEqual(self.panel._btn_thumbnails.text(), "Thumbnails")
+        self.assertEqual(self.panel._btn_thumbnails.text(), "View")
 
     def test_narrow_row_moves_controls_into_the_overflow_menu(self):
         chosen = self.panel.getColumnVisibility()

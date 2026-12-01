@@ -1073,6 +1073,20 @@ def getThemeStylesheet(palette, font_size_pt=10, metrics=None):
         outline: none;
         border: none;
     }}
+    QListView#panelFileGrid {{
+        background-color: {c['panel_bg']};
+        color: {c['text']};
+        selection-background-color: {c['selection']};
+        selection-color: {c['text']};
+        outline: none;
+    }}
+    QListView#panelFileGrid::item:hover {{
+        background-color: {c['hover']};
+    }}
+    QListView#panelFileGrid::item:selected {{
+        background-color: {c['selection']};
+        color: {c['text']};
+    }}
 
     /* ====================================================== */
     /* Header View (Table Column Headers)                      */
@@ -1528,16 +1542,19 @@ def getThemeStylesheet(palette, font_size_pt=10, metrics=None):
         border: 1px solid {c['panel_focus_ring']};
     }}
 
-    QWidget#filePanel QTableView#panelFileTable {{
+    QWidget#filePanel QTableView#panelFileTable,
+    QWidget#filePanel QListView#panelFileGrid {{
         border: 1px solid transparent;
         border-radius: {m['radius_lg']}px;
     }}
-    QWidget#filePanelActive QTableView#panelFileTable {{
+    QWidget#filePanelActive QTableView#panelFileTable,
+    QWidget#filePanelActive QListView#panelFileGrid {{
         border: 1px solid {c['panel_focus_ring']};
         border-radius: {m['radius_lg']}px;
     }}
 
-    QTableView#panelFileTable:focus, QLineEdit#panelFilterEdit:focus {{
+    QTableView#panelFileTable:focus, QListView#panelFileGrid:focus,
+    QLineEdit#panelFilterEdit:focus {{
         border: 1px solid {c['active_border']};
     }}
 
