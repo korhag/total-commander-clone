@@ -88,7 +88,7 @@ def explainFileError(message):
         if digits:
             code = int("".join(digits))
     if code == _WIN_ACCESS_DENIED:
-        return "You do not have permission to write in that folder."
+        return "Access was denied. Check the file and folder permissions."
     if code == _WIN_SHARING_VIOLATION:
         return "The file is in use by another program."
     if code == _WIN_DISK_FULL:
@@ -99,7 +99,7 @@ def explainFileError(message):
         return "The cloud drive could not finish this file."
     lower = message.lower()
     if "access is denied" in lower or "permission denied" in lower:
-        return "You do not have permission to write in that folder."
+        return "Access was denied. Check the file and folder permissions."
     if "being used by another process" in lower or "sharing violation" in lower:
         return "The file is in use by another program."
     if "no space left" in lower or "disk full" in lower:
@@ -109,16 +109,7 @@ def explainFileError(message):
     return ""
 
 
-def _formatByteSize(num_bytes):
-    """Human-readable size for progress labels."""
-    if num_bytes < 1024:
-        return f"{num_bytes} B"
-    size = float(num_bytes)
-    for unit in ("KB", "MB", "GB", "TB"):
-        size /= 1024.0
-        if size < 1024.0:
-            return f"{size:.1f} {unit}"
-    return f"{size / 1024.0:.1f} PB"
+from size_format import formatFileSize as _formatByteSize
 
 
 def _pathByteSize(path, cancel_check):

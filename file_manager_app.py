@@ -1940,21 +1940,27 @@ class FileManagerApp(QMainWindow):
 
     def _onTransferTaskAdded(self, task):
         self._transfers_bar.updateFromQueue(self._transfer_queue)
-        self._tb_transfers.setVisible(self._transfer_queue.hasActiveWork())
+        self._tb_transfers.setVisible(self._transfer_queue.hasActiveWork() or bool(self._transfer_queue.issueCount()))
         if self._transfers_details is not None and self._transfers_details.isVisible():
             self._transfers_details.onTaskAdded(task)
 
     def _onTransferTaskUpdated(self, task):
         self._transfers_bar.updateFromQueue(self._transfer_queue)
-        self._tb_transfers.setVisible(self._transfer_queue.hasActiveWork())
+        self._tb_transfers.setVisible(self._transfer_queue.hasActiveWork() or bool(self._transfer_queue.issueCount()))
         if self._transfers_details is not None and self._transfers_details.isVisible():
             self._transfers_details.onTaskUpdated(task)
 
     def _onTransferTaskFinished(self, task, success, message):
         self._transfers_bar.updateFromQueue(self._transfer_queue)
-        self._tb_transfers.setVisible(self._transfer_queue.hasActiveWork())
+        self._tb_transfers.setVisible(self._transfer_queue.hasActiveWork() or bool(self._transfer_queue.issueCount()))
         if self._transfers_details is not None and self._transfers_details.isVisible():
             self._transfers_details.onTaskFinished(task, success, message)
+        if getattr(task, 'transfer_result', None) is not None:
+            # Individual paths may have moved, failed, or been renamed. Refresh
+            # actual filesystem state instead of assuming every source moved.
+            self._refreshBothPanels()
+            self._showStatus(message, timeout=0 if task.issues else 5000)
+            return
         if not success:
             self._refreshBothPanels()
             if (
@@ -2003,7 +2009,7 @@ class FileManagerApp(QMainWindow):
 
     def _onTransferQueueIdle(self):
         self._transfers_bar.updateFromQueue(self._transfer_queue)
-        self._tb_transfers.setVisible(self._transfer_queue.hasActiveWork())
+        self._tb_transfers.setVisible(self._transfer_queue.hasActiveWork() or bool(self._transfer_queue.issueCount()))
 
     def _clearClipboard(self):
         self._clipboard_paths = []
@@ -2012,6 +2018,22 @@ class FileManagerApp(QMainWindow):
         mime = clipboard.mimeData()
         if mime is not None and mime.hasUrls():
             clipboard.clear()
+
+    def _clearClipboardIfUnchanged(self, original_paths):
+        """Do not clear newer clipboard content after a background move."""
+        def normalized(paths):
+            return [os.path.normcase(os.path.normpath(path)) for path in paths]
+
+        original = normalized(original_paths)
+        if self._clipboard_mode == 'cut' and normalized(self._clipboard_paths) == original:
+            self._clipboard_paths = []
+            self._clipboard_mode = None
+        clipboard = QApplication.clipboard()
+        mime = clipboard.mimeData()
+        if mime and mime.hasUrls():
+            paths = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
+            if normalized(paths) == original and getClipboardDropEffect() == 'move':
+                clipboard.clear()
 
     # --------------------------------------------------------
     # Method: _initBottomBar
@@ -3167,7 +3189,7 @@ class FileManagerApp(QMainWindow):
                 self._transfer_queue.enqueueMove(
                     os_paths,
                     dest,
-                    on_success=self._clearClipboard,
+                    on_success=lambda paths=tuple(os_paths): self._clearClipboardIfUnchanged(paths),
                     clear_clipboard_on_success=True,
                 )
                 self._showStatus(f"Move queued ({len(os_paths)} item(s)).")
@@ -3188,7 +3210,7 @@ class FileManagerApp(QMainWindow):
             self._transfer_queue.enqueueMove(
                 self._clipboard_paths,
                 dest,
-                on_success=self._clearClipboard,
+                on_success=lambda paths=tuple(self._clipboard_paths): self._clearClipboardIfUnchanged(paths),
                 clear_clipboard_on_success=True,
             )
             self._showStatus(f"Move queued ({len(self._clipboard_paths)} item(s)).")

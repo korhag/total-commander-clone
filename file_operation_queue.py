@@ -27,6 +27,7 @@ from file_operations import (
 STATUS_PENDING = "pending"
 STATUS_RUNNING = "running"
 STATUS_COMPLETED = "completed"
+STATUS_PARTIAL = "partial"
 STATUS_FAILED = "failed"
 STATUS_CANCELLED = "cancelled"
 
@@ -56,6 +57,15 @@ class FileOperationTask:
     compression_level: str = ""
     base_dir: str = ""
     waiting_for_decision: bool = False
+    issues: list = field(default_factory=list)
+    transfer_result: Optional[dict] = None
+    transfer_pairs: Optional[list] = None
+    transfer_choice: Optional[str] = None
+    expected_destinations: dict = field(default_factory=dict)
+    cleanup_roots: dict = field(default_factory=dict)
+    origin_task_id: Optional[str] = None
+    origin_issues: list = field(default_factory=list)
+    dismissed_issue_count: int = 0
 
     def summaryLabel(self):
         """Short label for list rows and the transfers bar."""
@@ -122,6 +132,55 @@ class FileOperationQueue(QObject):
             t.status in (STATUS_PENDING, STATUS_RUNNING)
             for t in self._tasks
         )
+
+    def issueCount(self):
+        return sum(len(task.issues) for task in self._tasks)
+
+    def reviewIssues(self, task_id, issues, action):
+        """Resolve selected records or queue an exact-path retry."""
+        task = self._taskById(task_id)
+        if not task:
+            return None
+        current_ids = {id(item) for item in task.issues}
+        selected = [item for item in issues if id(item) in current_ids and not item.get('retrying')]
+        if action == 'dismiss':
+            selected_ids = {id(item) for item in selected}
+            task.issues = [item for item in task.issues if id(item) not in selected_ids]
+            task.dismissed_issue_count += len(selected)
+            self._refreshIssueMessage(task)
+            self.taskUpdated.emit(task)
+            self._checkIdle()
+            return None
+        wanted = 'error' if action == 'retry' else 'conflict'
+        selected = [item for item in selected if item['kind'] == wanted]
+        if not selected or action not in ('retry', 'replace', 'keep_both'):
+            return None
+        expected = {}
+        if action == 'replace':
+            for item in selected:
+                expected[item['destination']] = item.get('destination_signature')
+        for item in selected:
+            item['retrying'] = True
+        self.taskUpdated.emit(task)
+        cleanup_roots = {}
+        roots_by_path = {os.path.normcase(os.path.normpath(root)): root for root in task.source_paths}
+        for item in selected:
+            source = item['source']
+            path = os.path.normpath(source)
+            while path:
+                root = roots_by_path.get(os.path.normcase(path))
+                if root is not None:
+                    cleanup_roots[source] = task.cleanup_roots.get(root, root)
+                    break
+                parent = os.path.dirname(path)
+                if parent == path:
+                    break
+                path = parent
+        return self._enqueue(task.operation, [item['source'] for item in selected], task.destination,
+                             transfer_pairs=[(item['source'], item['destination']) for item in selected],
+                             transfer_choice=action if action != 'retry' else None,
+                             expected_destinations=expected, cleanup_roots=cleanup_roots, origin_task_id=task.id,
+                             origin_issues=selected)
 
     def enqueueCopy(self, file_paths, destination, on_success=None, relative_paths=None):
         return self._enqueue(
@@ -209,6 +268,7 @@ class FileOperationQueue(QObject):
         if not task:
             return
         if task.status == STATUS_PENDING:
+            self._finishRetry(task, set())
             task.status = STATUS_CANCELLED
             task.message = "Cancelled."
             self.taskUpdated.emit(task)
@@ -239,7 +299,7 @@ class FileOperationQueue(QObject):
         """Remove finished tasks from the list."""
         self._tasks = [
             t for t in self._tasks
-            if t.status not in (STATUS_COMPLETED, STATUS_FAILED, STATUS_CANCELLED)
+            if t.status not in (STATUS_COMPLETED, STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED) or t.issues
         ]
         self._checkIdle()
 
@@ -260,6 +320,12 @@ class FileOperationQueue(QObject):
         password="",
         compression_level="",
         base_dir="",
+        transfer_pairs=None,
+        transfer_choice=None,
+        expected_destinations=None,
+        cleanup_roots=None,
+        origin_task_id=None,
+        origin_issues=None,
     ):
         if not file_paths:
             return None
@@ -282,6 +348,12 @@ class FileOperationQueue(QObject):
             password=password or "",
             compression_level=compression_level or "",
             base_dir=base_dir or "",
+            transfer_pairs=transfer_pairs,
+            transfer_choice=transfer_choice,
+            expected_destinations=expected_destinations or {},
+            cleanup_roots=cleanup_roots or {},
+            origin_task_id=origin_task_id,
+            origin_issues=origin_issues or [],
         )
         self._tasks.append(task)
         self.taskAdded.emit(task)
@@ -309,16 +381,20 @@ class FileOperationQueue(QObject):
         self._worker.progressChanged.connect(self._onProgress)
         self._worker.operationFinished.connect(self._onFinished)
         self._worker.errorOccurred.connect(self._onError)
-        if task.operation in (
-            FileOperationWorker.OPERATION_COPY,
-            FileOperationWorker.OPERATION_MOVE,
-            "extract",
-        ):
+        if task.operation == "extract":
             self._worker.conflictDetected.connect(self._onConflictDetected)
         self._worker.start()
 
     def _createWorker(self, task):
         """Pick the thread class for this operation."""
+        if task.operation in (FileOperationWorker.OPERATION_COPY, FileOperationWorker.OPERATION_MOVE):
+            from resilient_transfer import ResilientTransferWorker
+            return ResilientTransferWorker(
+                task.operation, task.source_paths, task.destination, self,
+                relative_paths=task.relative_paths, pairs=task.transfer_pairs,
+                choice=task.transfer_choice, expected=task.expected_destinations,
+                cleanup_roots=task.cleanup_roots,
+            )
         if task.operation == "extract":
             from archive_operations import ArchiveExtractWorker
 
@@ -402,30 +478,68 @@ class FileOperationQueue(QObject):
             worker.progressChanged.disconnect(self._onProgress)
             worker.operationFinished.disconnect(self._onFinished)
             worker.errorOccurred.disconnect(self._onError)
-            try:
-                worker.conflictDetected.disconnect(self._onConflictDetected)
-            except TypeError:
-                pass
+            if hasattr(worker, 'conflictDetected'):
+                try:
+                    worker.conflictDetected.disconnect(self._onConflictDetected)
+                except TypeError:
+                    pass
             worker.wait(3000)
 
         if not task:
             self._tryStartNext()
             return
 
+        result = getattr(worker, 'result', None)
+        if isinstance(result, dict):
+            task.transfer_result = result
+            task.issues = list(result['issues'])
+            self._finishRetry(task, set(worker.completed_pairs))
         task.message = message
         task.progress = 100 if success else task.progress
-        if not success and "cancel" in message.lower():
+        if (result is not None and result['cancelled']) or (result is None and not success and "cancel" in message.lower()):
             task.status = STATUS_CANCELLED
         elif success:
             task.status = STATUS_COMPLETED
             if task.on_success:
                 task.on_success()
+        elif result and (result['files'] or result['folders']):
+            task.status = STATUS_PARTIAL
         else:
             task.status = STATUS_FAILED
 
         self.taskUpdated.emit(task)
         self.taskFinished.emit(task, success, message)
         self._tryStartNext()
+
+    def _finishRetry(self, task, completed):
+        origin = self._taskById(task.origin_task_id) if task.origin_task_id else None
+        if not origin:
+            return
+        resolved = set()
+        for item in task.origin_issues:
+            if (item['source'], item['destination']) in completed:
+                resolved.add(id(item))
+            else:
+                item.pop('retrying', None)
+        origin.issues = [item for item in origin.issues if id(item) not in resolved]
+        self._refreshIssueMessage(origin)
+        self.taskUpdated.emit(origin)
+
+    @staticmethod
+    def _refreshIssueMessage(task):
+        if not task.transfer_result:
+            return
+        result = task.transfer_result
+        parts = [f"{result['files']:,} files transferred"]
+        if result['folders']:
+            parts.append(f"{result['folders']:,} folders moved")
+        if task.issues:
+            parts.append(f"{len(task.issues):,} issues still to review")
+        else:
+            parts.append('Review finished; follow-up results appear as separate transfers')
+        if task.dismissed_issue_count:
+            parts.append(f"{task.dismissed_issue_count:,} skipped or dismissed")
+        task.message = ' · '.join(parts)
 
     def _taskById(self, task_id):
         for task in self._tasks:

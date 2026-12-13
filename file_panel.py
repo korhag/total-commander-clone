@@ -152,16 +152,7 @@ def _setDynamicProperty(widget, name, value):
 # ------------------------------------------------------------
 # Helper: human-readable file size
 # ------------------------------------------------------------
-def formatFileSize(size_bytes):
-    if size_bytes < 0:
-        return ""
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if abs(size_bytes) < 1024.0:
-            if unit == "B":
-                return f"{size_bytes} B"
-            return f"{size_bytes:.1f} {unit}"
-        size_bytes /= 1024.0
-    return f"{size_bytes:.1f} PB"
+from size_format import formatFileSize
 
 
 # ------------------------------------------------------------

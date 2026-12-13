@@ -23,7 +23,9 @@ def folderTreeStats(path, is_cancelled=None):
     file_count = 0
     dir_count = 0
     try:
-        for root, dirs, files in os.walk(path):
+        def fail(error):
+            raise error
+        for root, dirs, files in os.walk(path, onerror=fail):
             if is_cancelled is not None and is_cancelled():
                 return None
             dir_count += len(dirs)
@@ -32,7 +34,7 @@ def folderTreeStats(path, is_cancelled=None):
                 try:
                     total_bytes += os.path.getsize(os.path.join(root, name))
                 except OSError:
-                    pass
+                    return None
     except OSError:
         return None
     return total_bytes, file_count, dir_count
@@ -56,7 +58,7 @@ def folderImmediateItemCount(path):
 # ------------------------------------------------------------
 class FolderSizeWorker(QThread):
 
-    finishedOk = pyqtSignal(int, int, int)  # bytes, files, dirs
+    finishedOk = pyqtSignal(object, object, object)  # Python integers can exceed 32 bits
     failed = pyqtSignal(str)
 
     def __init__(self, path, parent=None):
@@ -78,7 +80,7 @@ class FolderSizeWorker(QThread):
             if self._cancelled:
                 return
             if stats is None:
-                self.failed.emit("Could not read folder.")
+                self.failed.emit("Size unavailable because some items could not be read.")
                 return
             total_bytes, file_count, dir_count = stats
             if self._cancelled:

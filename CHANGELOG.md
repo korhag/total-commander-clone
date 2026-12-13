@@ -9,11 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Copy and move issues**: Continue transferring other files when an item fails or already exists. Review conflicts and errors in Transfers, then retry failed files or choose how to handle conflicts.
 - **File grid and thumbnails**: Choose Details or Grid for each tab, enable photo and Windows video previews, and select a preview size.
 - **Date Modified format**: Choose more date and time formats in Settings or from the Date Modified column header. Both panes use the saved choice.
 
 ### Fixed
 
+- **Folder sizes**: Properties and folder comparisons keep accurate totals for folders larger than 2 GB and show when a size cannot be calculated completely.
+- **Copy and move safety**: Preserve completed files during partial transfers and cancellation. Keep unsuccessful move sources and existing destination files intact.
 - **Date Modified sorting**: Folders stay above files in either sort direction, with each group ordered by its full modification time.
 - **Windows build signing**: With a trusted signing identity configured, the installer and updater verify Waypane and its bundled native files before replacing the installed build. See [Windows signing setup](scripts/windows-signing.md).
 
