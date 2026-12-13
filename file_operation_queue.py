@@ -11,6 +11,7 @@ from typing import Callable, List, Optional
 
 from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QDialog
+from transfer_ledger import TransferLedger
 
 from file_operations import (
     FileOperationWorker,
@@ -53,6 +54,8 @@ class FileOperationTask:
     archive_path: str = ""
     members: Optional[List[str]] = None
     archive_format: str = ""
+    archive_replace: bool = False
+    archive_expected: object = None
     password: str = ""
     compression_level: str = ""
     base_dir: str = ""
@@ -63,6 +66,7 @@ class FileOperationTask:
     transfer_choice: Optional[str] = None
     expected_destinations: dict = field(default_factory=dict)
     cleanup_roots: dict = field(default_factory=dict)
+    transfer_ledger: object = field(default_factory=TransferLedger)
     origin_task_id: Optional[str] = None
     origin_issues: list = field(default_factory=list)
     dismissed_issue_count: int = 0
@@ -162,6 +166,18 @@ class FileOperationQueue(QObject):
         for item in selected:
             item['retrying'] = True
         self.taskUpdated.emit(task)
+        if task.operation == 'compress':
+            item = selected[0]
+            return self._enqueue(
+                'compress', task.source_paths, item['destination'],
+                archive_format=task.archive_format, password=task.password,
+                compression_level=task.compression_level, base_dir=task.base_dir,
+                archive_replace=action == 'replace' or (action == 'retry' and task.archive_replace),
+                archive_expected=(item.get('destination_signature') if action == 'replace' else task.archive_expected),
+                transfer_choice=action if action == 'keep_both' else None,
+                transfer_pairs=[(item['source'], item['destination']) for item in selected],
+                origin_task_id=task.id, origin_issues=selected,
+            )
         cleanup_roots = {}
         roots_by_path = {os.path.normcase(os.path.normpath(root)): root for root in task.source_paths}
         for item in selected:
@@ -180,7 +196,7 @@ class FileOperationQueue(QObject):
                              transfer_pairs=[(item['source'], item['destination']) for item in selected],
                              transfer_choice=action if action != 'retry' else None,
                              expected_destinations=expected, cleanup_roots=cleanup_roots, origin_task_id=task.id,
-                             origin_issues=selected)
+                             origin_issues=selected, transfer_ledger=task.transfer_ledger)
 
     def enqueueCopy(self, file_paths, destination, on_success=None, relative_paths=None):
         return self._enqueue(
@@ -242,6 +258,8 @@ class FileOperationQueue(QObject):
         password="",
         base_dir="",
         on_success=None,
+        replace_existing=False,
+        expected_destination=None,
     ):
         """Create one archive. archive_out is the new file, not a folder."""
         return self._enqueue(
@@ -253,6 +271,8 @@ class FileOperationQueue(QObject):
             password=password or "",
             compression_level=level or "normal",
             base_dir=base_dir or "",
+            archive_replace=replace_existing,
+            archive_expected=expected_destination,
         )
 
     def cancelActive(self):
@@ -297,10 +317,19 @@ class FileOperationQueue(QObject):
 
     def clearCompleted(self):
         """Remove finished tasks from the list."""
+        previous = self._tasks
         self._tasks = [
             t for t in self._tasks
             if t.status not in (STATUS_COMPLETED, STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED) or t.issues
         ]
+        retained = {id(task.transfer_ledger) for task in self._tasks}
+        closed = set()
+        for task in previous:
+            ledger = task.transfer_ledger
+            key = id(ledger)
+            if key not in retained and key not in closed:
+                ledger.close()
+                closed.add(key)
         self._checkIdle()
 
     # --------------------------------------------------------
@@ -320,10 +349,13 @@ class FileOperationQueue(QObject):
         password="",
         compression_level="",
         base_dir="",
+        archive_replace=False,
+        archive_expected=None,
         transfer_pairs=None,
         transfer_choice=None,
         expected_destinations=None,
         cleanup_roots=None,
+        transfer_ledger=None,
         origin_task_id=None,
         origin_issues=None,
     ):
@@ -345,6 +377,8 @@ class FileOperationQueue(QObject):
             archive_path=archive_path or "",
             members=list(members) if members else None,
             archive_format=archive_format or "",
+            archive_replace=archive_replace,
+            archive_expected=archive_expected,
             password=password or "",
             compression_level=compression_level or "",
             base_dir=base_dir or "",
@@ -352,6 +386,7 @@ class FileOperationQueue(QObject):
             transfer_choice=transfer_choice,
             expected_destinations=expected_destinations or {},
             cleanup_roots=cleanup_roots or {},
+            transfer_ledger=transfer_ledger if transfer_ledger is not None else TransferLedger(),
             origin_task_id=origin_task_id,
             origin_issues=origin_issues or [],
         )
@@ -394,7 +429,11 @@ class FileOperationQueue(QObject):
                 relative_paths=task.relative_paths, pairs=task.transfer_pairs,
                 choice=task.transfer_choice, expected=task.expected_destinations,
                 cleanup_roots=task.cleanup_roots,
+                ledger=task.transfer_ledger,
             )
+        if task.operation == FileOperationWorker.OPERATION_DELETE:
+            from trash_worker import TrashWorker
+            return TrashWorker(task.source_paths, self)
         if task.operation == "extract":
             from archive_operations import ArchiveExtractWorker
 
@@ -415,6 +454,10 @@ class FileOperationQueue(QObject):
                 task.compression_level,
                 password=task.password,
                 base_dir=task.base_dir,
+                replace_existing=task.archive_replace,
+                expected_destination=task.archive_expected,
+                keep_both=task.transfer_choice == 'keep_both',
+                retry_pairs=task.transfer_pairs,
                 parent=self,
             )
         return FileOperationWorker(
@@ -530,7 +573,12 @@ class FileOperationQueue(QObject):
         if not task.transfer_result:
             return
         result = task.transfer_result
-        parts = [f"{result['files']:,} files transferred"]
+        if task.operation == FileOperationWorker.OPERATION_DELETE:
+            parts = [f"{result['files']:,} items sent to Trash"]
+        elif task.operation == 'compress':
+            parts = [f"{result['files']:,} items compressed"]
+        else:
+            parts = [f"{result['files']:,} files transferred"]
         if result['folders']:
             parts.append(f"{result['folders']:,} folders moved")
         if task.issues:

@@ -2584,23 +2584,6 @@ class FileManagerApp(QMainWindow):
             return
         chosen = dialog.values()
         target = chosen["archive_path"]
-        if chosen.get("replace") and os.path.lexists(target):
-            try:
-                if os.path.isdir(target):
-                    QMessageBox.warning(
-                        self,
-                        "Compress",
-                        "A folder with that name already exists.",
-                    )
-                    return
-                os.remove(target)
-            except OSError as exc:
-                QMessageBox.warning(
-                    self,
-                    "Compress",
-                    f"Could not replace the existing file:\n{exc}",
-                )
-                return
         self._transfer_queue.enqueueCompress(
             paths,
             target,
@@ -2608,6 +2591,8 @@ class FileManagerApp(QMainWindow):
             chosen["level"],
             password=chosen.get("password") or "",
             base_dir=chosen.get("base_dir") or self._active_panel.currentPath(),
+            replace_existing=chosen.get("replace", False),
+            expected_destination=chosen.get("replace_signature"),
         )
         self._showStatus(f"Compress queued ({len(paths)} item(s)).")
 

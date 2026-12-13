@@ -1205,12 +1205,9 @@ class FileOperationWorker(QThread):
     def _deleteItem(self, path):
         try:
             from send2trash import send2trash
-            send2trash(path)
-        except ImportError:
-            if os.path.isdir(path):
-                shutil.rmtree(path)
-            else:
-                os.remove(path)
+        except ImportError as exc:
+            raise OSError('Recycle Bin or Trash is unavailable. The original was kept.') from exc
+        send2trash(path)
 
 # ============================================================
 # Class: FileOperationDialog

@@ -19,6 +19,7 @@ from PyQt5.QtWidgets import (
 )
 
 from archive_backend import COMPRESS_FORMATS, COMPRESSION_LEVELS
+from resilient_transfer import destination_fingerprint
 
 
 # ------------------------------------------------------------
@@ -53,6 +54,7 @@ class CompressDialog(QDialog):
         self._other_folder = other_folder or ""
         self._base_name = defaultArchiveBaseName(self._paths, self._this_folder)
         self._replace = False
+        self._replace_signature = None
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -114,6 +116,7 @@ class CompressDialog(QDialog):
             "password": self._password.text() if spec.get("password") else "",
             "base_dir": self._this_folder,
             "replace": self._replace,
+            "replace_signature": self._replace_signature,
         }
 
     def accept(self):
@@ -123,6 +126,14 @@ class CompressDialog(QDialog):
             QMessageBox.warning(self, "Compress", "Enter a name for the archive.")
             return
         if os.path.lexists(target):
+            if os.path.isdir(target):
+                QMessageBox.warning(self, "Compress", "A folder with that name already exists.")
+                return
+            try:
+                signature = destination_fingerprint(target)
+            except OSError as exc:
+                QMessageBox.warning(self, "Compress", f"Could not inspect the existing item.\n\n{exc}")
+                return
             reply = QMessageBox.question(
                 self,
                 "Compress",
@@ -133,6 +144,7 @@ class CompressDialog(QDialog):
             if reply != QMessageBox.Yes:
                 return
             self._replace = True
+            self._replace_signature = signature
         super().accept()
 
     def _onFormatChanged(self):

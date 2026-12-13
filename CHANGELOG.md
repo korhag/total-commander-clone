@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Transfer safety**: Preserve Windows alternate data streams, protect files being edited during copy and move, report newly appearing source items, and retry interrupted folder copies without new conflicts for files already copied.
+- **Archive replacement**: Build a replacement archive separately and keep the previous archive if the build is cancelled, fails, or its destination changes.
+- **Recycle Bin**: Keep originals and report an issue when Trash is unavailable instead of permanently deleting files.
 - **Folder sizes**: Properties and folder comparisons keep accurate totals for folders larger than 2 GB and show when a size cannot be calculated completely.
 - **Copy and move safety**: Preserve completed files during partial transfers and cancellation. Keep unsuccessful move sources and existing destination files intact.
 - **Date Modified sorting**: Folders stay above files in either sort direction, with each group ordered by its full modification time.

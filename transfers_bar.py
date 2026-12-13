@@ -246,7 +246,8 @@ class _IssueModel(QAbstractTableModel):
         if not index.isValid() or role not in (Qt.DisplayRole, Qt.ToolTipRole):
             return None
         issue = self.items[index.row()]
-        kind = {'error': 'Failed', 'conflict': 'Conflict', 'cleanup': 'Original kept'}.get(issue['kind'], issue['kind'])
+        kind = {'error': 'Failed', 'conflict': 'Conflict', 'cleanup': 'Needs attention',
+                'metadata': 'Metadata warning'}.get(issue['kind'], issue['kind'])
         if issue.get('retrying'):
             kind += ' · queued'
         return (kind, issue['source'], issue['destination'])[index.column()]

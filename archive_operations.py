@@ -10,6 +10,7 @@ new archive next to the selection or in the other panel.
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import uuid
 
@@ -28,6 +29,8 @@ from archive_backend import (
     stream7z,
 )
 from file_operations import FileOperationWorker, UserAbortError
+from resilient_transfer import ResilientTransferWorker, _numbered_path, _relation, destination_fingerprint
+from transfer_file_safety import DestinationChanged, RecoveryRequired, replace_with_backup
 
 
 # ------------------------------------------------------------
@@ -144,41 +147,90 @@ class ArchiveCompressWorker(FileOperationWorker):
         password="",
         base_dir="",
         parent=None,
+        *, replace_existing=False, expected_destination=None, keep_both=False, retry_pairs=None,
     ):
         super().__init__(self.OPERATION_COMPRESS, list(sources), archive_out, parent)
         self._fmt = fmt or "zip"
         self._level = level or "normal"
         self._password = password or ""
         self._base_dir = base_dir or ""
+        self._replace_existing = replace_existing
+        self._expected_destination = expected_destination
+        self._keep_both = keep_both
+        self._retry_pairs = list(retry_pairs or [])
+        self.completed_pairs = []
+        self.result = None
 
     def run(self):
-        archive_out = self._destination
+        archive_out = os.path.abspath(self._destination) if self._destination else ''
         if not archive_out or not self._file_paths:
             self.operationFinished.emit(False, "Nothing to compress.")
             return
-        existed = os.path.lexists(archive_out)
+        stage = None
+        issues = []
+        cancelled = False
+        count = 0
+        source = self._file_paths[0]
         try:
             parent = os.path.dirname(archive_out)
+            for item in self._file_paths:
+                if os.path.isdir(item) and _relation(item, archive_out) in ('same', 'inside'):
+                    raise OSError('Choose a destination outside the folder being compressed.')
             if parent:
                 os.makedirs(parent, exist_ok=True)
+            if self._keep_both:
+                archive_out = _numbered_path(archive_out)
+            elif self._replace_existing:
+                if destination_fingerprint(archive_out) != self._expected_destination or self._expected_destination is None:
+                    raise DestinationChanged('The existing archive changed after you reviewed it.')
+            elif os.path.lexists(archive_out):
+                raise DestinationChanged('An item already exists at the archive destination.')
+            stage = tempfile.mkdtemp(prefix='.waypane-archive-', dir=parent or '.')
+            self._destination = os.path.join(stage, os.path.basename(archive_out))
             names = self._relativeNames()
             if self._fmt in PIPED_COMPRESS_TYPES:
                 self._compressPiped(names)
             else:
                 self._compressDirect(names)
+            if self._cancelled:
+                raise UserAbortError()
+            if self._replace_existing and not self._keep_both:
+                backup = replace_with_backup(self._destination, archive_out, self._expected_destination,
+                                             destination_fingerprint, ResilientTransferWorker._commit_new)
+                if backup:
+                    issues.append(dict(kind='cleanup', source=source, destination=backup,
+                                       error='The previous archive was kept as a backup because it changed or could not be removed safely.'))
+            elif not ResilientTransferWorker._commit_new(self._destination, archive_out):
+                raise DestinationChanged('An item appeared at the archive destination.')
+            count = len(names)
             self.progressChanged.emit(100, os.path.basename(archive_out), "Done")
-            self.operationFinished.emit(
-                True, f"Compressed {len(names)} item(s)."
-            )
         except UserAbortError:
-            self._removeNewOutput(existed)
-            self.operationFinished.emit(False, "Operation cancelled.")
-        except ArchiveToolError as exc:
-            self._removeNewOutput(existed)
-            self.operationFinished.emit(False, str(exc))
+            cancelled = True
+        except DestinationChanged as exc:
+            try:
+                signature = destination_fingerprint(archive_out)
+            except OSError:
+                signature = None
+            issues.append(dict(kind='conflict', source=source, destination=archive_out,
+                               error=str(exc), destination_signature=signature))
+        except RecoveryRequired as exc:
+            issues.append(dict(kind='cleanup', source=source, destination=exc.backup, error=str(exc)))
         except Exception as exc:
-            self._removeNewOutput(existed)
-            self.operationFinished.emit(False, str(exc))
+            issues.append(dict(kind='error', source=source, destination=archive_out, error=str(exc)))
+        finally:
+            self._destination = archive_out
+            if stage:
+                try:
+                    shutil.rmtree(stage)
+                except OSError as exc:
+                    issues.append(dict(kind='cleanup', source=source, destination=stage,
+                                       error=f'Could not remove temporary archive files: {exc}'))
+        if not cancelled:
+            self.completed_pairs = self._retry_pairs
+        self.result = dict(issues=issues, files=count, folders=0, bytes=0, cancelled=cancelled)
+        status = 'Cancelled' if cancelled else ('Completed with issues' if issues else 'Completed')
+        self.operationFinished.emit(not cancelled and not issues,
+                                    f'{status} · {count:,} items compressed · {len(issues):,} issues')
 
     def _relativeNames(self):
         base = self._base_dir or os.path.dirname(self._file_paths[0])
