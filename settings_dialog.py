@@ -121,11 +121,11 @@ class SettingsDialog(QDialog):
         update_box = QGroupBox("Keep up to date", self)
         update_layout = QVBoxLayout(update_box)
         self._check_updates = QCheckBox(
-            "Check for updates from Git when the app starts", self
+            "Check for updates when Waypane starts", self
         )
         self._check_updates.setToolTip(
-            "Compares this app’s version to APP_VERSION on the Git remote.\n"
-            "If a newer version exists, you can pull and rebuild."
+            "Compare the running app with local source and GitHub.\n"
+            "Waypane will ask before downloading or rebuilding."
         )
         self._cache_scans = QCheckBox(
             "Cache recursive folder scans (Subfolders search)", self

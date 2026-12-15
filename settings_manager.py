@@ -133,6 +133,8 @@ DEFAULT_STATE = {
     "bookmarks": [],
     "recent_paths": [],
     "libraries": [],
+    # Path confirmations belong to this machine and are never bundled with profiles.
+    "local_library_roots": {},
     "folder_tags": {},
     "saved_library_filters": [],
     "saved_file_filters": [],
@@ -626,9 +628,11 @@ class SettingsManager:
     def saveSettings(self):
         return self._persist(write_settings=True, write_state=False)
 
-    def commitLibraryState(self, libraries, folder_tags):
+    def commitLibraryState(self, libraries, folder_tags, local_roots=None):
         """Publish staged metadata only after the state file was replaced."""
         state = dict(self._state, libraries=libraries, folder_tags=folder_tags)
+        if local_roots is not None:
+            state["local_library_roots"] = local_roots
         if not self._writeJson(self._state_path, state):
             return False
         self._state = state
@@ -731,6 +735,8 @@ class SettingsManager:
 
         applied_state_keys = []
         if isinstance(state, dict):
+            if "libraries" in state:
+                self._state["local_library_roots"] = {}
             if "pane_layout" not in state:
                 self.setPaneLayout("both")
             for key in PROFILE_STATE_KEYS:

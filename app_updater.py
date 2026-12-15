@@ -1,17 +1,15 @@
 """
-Waypane - Startup update check
-Compare local APP_VERSION to the public GitHub repo (and/or local git remote)
-and optionally launch scripts/update-and-rebuild.bat (pull + build).
-
-The canonical public repo needs no username/PAT for read (fetch/pull/raw).
+Waypane - Read-only version checks, explicit Windows rebuilds and separate publishing.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 import os
+from pathlib import Path
 import re
 import subprocess
-import urllib.error
+import sys
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -27,13 +25,14 @@ from config_backup import (
 
 
 # Public upstream (read without credentials).
-PUBLIC_REPO_HTTPS = "https://github.com/korhag/total-commander-clone.git"
 PUBLIC_REPO_OWNER = "korhag"
-PUBLIC_REPO_NAME = "total-commander-clone"
+PUBLIC_REPO_NAME = "waypane"
+PUBLIC_REPO = f"{PUBLIC_REPO_OWNER}/{PUBLIC_REPO_NAME}"
+PUBLIC_REPO_HTTPS = f"https://github.com/{PUBLIC_REPO}.git"
 PUBLIC_DEFAULT_BRANCH = "main"
 
 _VERSION_RE = re.compile(
-    r'APP_VERSION\s*=\s*["\'](\d+\.\d+\.\d+(?:\.\d+)?)["\']'
+    r'(?m)^APP_VERSION\s*=\s*["\'](\d+\.\d+\.\d+(?:\.\d+)?)["\']'
 )
 
 
@@ -221,228 +220,101 @@ def ensurePublicOrigin(repo_root: str) -> Tuple[bool, str]:
     return False, out or "Could not configure origin"
 
 
-# ------------------------------------------------------------
-# Function: fetchPublicAppVersionViaHttps
-# Purpose: Read APP_VERSION from raw.githubusercontent.com (anonymous).
-# ------------------------------------------------------------
+def readSourceVersion(repo_root):
+    """Read the on-disk manifest without importing or executing the checkout."""
+    if not repo_root:
+        return None
+    try:
+        return parseAppVersionFromText((Path(repo_root) / "app_version.py").read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError):
+        return None
+
+
 def fetchPublicAppVersionViaHttps(branch: str = PUBLIC_DEFAULT_BRANCH) -> Tuple[Optional[str], str]:
-    branches: List[str] = []
-    if branch:
-        branches.append(branch)
-    if PUBLIC_DEFAULT_BRANCH not in branches:
-        branches.append(PUBLIC_DEFAULT_BRANCH)
-    if "master" not in branches:
-        branches.append("master")
-
+    # Both endpoints read the same branch. Never silently substitute a different branch.
+    urls = (
+        f"https://raw.githubusercontent.com/{PUBLIC_REPO}/{branch}/app_version.py",
+        f"https://api.github.com/repos/{PUBLIC_REPO}/contents/app_version.py?ref={branch}",
+    )
     errors = []
-    for br in branches:
-        url = (
-            f"https://raw.githubusercontent.com/{PUBLIC_REPO_OWNER}/"
-            f"{PUBLIC_REPO_NAME}/{br}/app_version.py"
-        )
+    for url in urls:
+        request = urllib.request.Request(url, headers={
+            "User-Agent": "Waypane-Updater", "Cache-Control": "no-cache",
+            "Accept": "application/vnd.github.raw+json",
+        })
         try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": "Waypane-Updater"},
-            )
-            with urllib.request.urlopen(req, timeout=20) as resp:
-                text = resp.read().decode("utf-8", errors="replace")
-            ver = parseAppVersionFromText(text)
-            if ver:
-                return ver, br
-            errors.append(f"{br}: no APP_VERSION in file")
-        except urllib.error.HTTPError as exc:
-            errors.append(f"{br}: HTTP {exc.code}")
-        except Exception as exc:
-            errors.append(f"{br}: {exc}")
-
-    return None, "; ".join(errors) if errors else "HTTPS version fetch failed"
+            with urllib.request.urlopen(request, timeout=6) as response:
+                version = parseAppVersionFromText(response.read(65536).decode("utf-8-sig"))
+            if version:
+                return version, branch
+            errors.append("Missing or invalid APP_VERSION")
+        except (OSError, ValueError) as exc:
+            errors.append(str(exc))
+    return None, " / ".join(dict.fromkeys(errors))
 
 
-# ------------------------------------------------------------
-# Function: _fetchRemoteBranch
-# Purpose: Fetch remote/branch anonymously; retry with saved PAT only if needed.
-# ------------------------------------------------------------
-def _fetchRemoteBranch(repo_root: str, remote: str, branch: str) -> Tuple[bool, str]:
-    ok, out = _runGit(repo_root, ["fetch", remote, branch], timeout=90)
-    if ok:
-        return True, out
+def versionStatus(running, source, remote):
+    """Choose the newest usable path without conflating source and installed versions."""
+    here = parseVersion(running)
+    disk = parseVersion(source)
+    online = parseVersion(remote)
+    if not here:
+        return "error", "The running version could not be read."
+    if disk and disk > here and (not online or disk >= online):
+        return "rebuild_available", "Newer source is ready on this computer."
+    if online and online > here:
+        return "update_available", "A newer version is available on GitHub."
+    if not online:
+        return "fetch_failed", "GitHub could not be checked."
+    if here > online:
+        if disk and here > disk:
+            return "local_ahead", "This build is newer than both the local source and GitHub."
+        return "local_ahead", "This build is newer than GitHub."
+    if disk and disk < here:
+        return "up_to_date", "This build matches GitHub. The local source is older."
+    return "up_to_date", "All three versions match." if disk else "This build matches GitHub."
 
-    # Public HTTPS remotes normally succeed without auth. Retry with PAT only
-    # when a saved account exists (e.g. private fork / rate limits).
-    auth_env = _authGitEnv(_loadSavedGitAuth(repo_root))
-    if not auth_env:
-        return False, out
-    return _runGit(repo_root, ["fetch", remote, branch], timeout=90, extra_env=auth_env)
 
-
-# ------------------------------------------------------------
-# Function: checkRemoteAppVersion
-# Purpose: Prefer anonymous GitHub raw version; fall back to git fetch/show.
-# Output: dict with status, local, remote, message, repo_root, …
-# ------------------------------------------------------------
 def checkRemoteAppVersion(
     local_version: str,
     project_root: Optional[str] = None,
     skip_version: str = "",
 ) -> Dict[str, Any]:
-    repo_root = resolveUpdateRepoRoot(project_root)
-    result: Dict[str, Any] = {
-        "status": "error",
-        "local": local_version,
-        "remote": "",
-        "repo_root": repo_root or "",
-        "message": "",
-        "branch": "",
-        "remote_name": "",
-        "source": "",
-        "can_publish": False,
+    root = resolveUpdateRepoRoot(project_root)
+    source = readSourceVersion(root)
+    remote, info = fetchPublicAppVersionViaHttps(PUBLIC_DEFAULT_BRANCH)
+    status, message = versionStatus(local_version, source, remote)
+    git_checkout = bool(root and (Path(root) / ".git").exists())
+    has_git = git_checkout and bool(remote) and _gitAvailable()
+    can_build = bool(root and os.name == "nt" and source
+                     and (Path(root) / "scripts/rebuild_windows.py").is_file()
+                     and (Path(root) / "Waypane.spec").is_file())
+    newer_source = compareVersions(source, local_version) == 1
+    blocked = ""
+    if not root:
+        blocked = "The project folder could not be found near this app."
+    elif not source:
+        blocked = "The local version could not be read from app_version.py."
+    elif not can_build and (newer_source or status == "update_available"):
+        blocked = "Automatic builds require the complete Windows project and its build tools."
+    elif status == "update_available" and git_checkout:
+        if not has_git or getWorkingTreeDirty(root) is not False:
+            blocked = "GitHub updates require a clean Git checkout. Save your local work first."
+        elif _currentBranch(root) != PUBLIC_DEFAULT_BRANCH:
+            blocked = "Switch to the main branch before downloading an update."
+    if skip_version and skip_version.strip() == remote and status == "update_available":
+        status = "skipped"
+    return {
+        "status": status, "message": message,
+        "local": local_version, "source_version": source or "", "remote": remote or "",
+        "repo_root": root or "", "repository": PUBLIC_REPO, "branch": PUBLIC_DEFAULT_BRANCH,
+        "checked_at": datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %z"),
+        "remote_error": "" if remote else info, "blocked": blocked,
+        "can_rebuild": can_build and newer_source,
+        "can_update": can_build and status == "update_available" and not blocked,
+        "can_publish": bool(has_git and remote and compareVersions(source, remote) == 1),
+        "git_checkout": git_checkout,
     }
-
-    if not repo_root:
-        result["status"] = "no_repo"
-        result["message"] = (
-            "Could not find the project folder near this app "
-            "(needs main.py and scripts\\update-and-rebuild.bat).\n"
-            f"Public repo: https://github.com/{PUBLIC_REPO_OWNER}/{PUBLIC_REPO_NAME}"
-        )
-        return result
-
-    script = os.path.join(repo_root, "scripts", "update-and-rebuild.bat")
-    if not os.path.isfile(script):
-        result["status"] = "no_script"
-        result["message"] = (
-            f"Update script not found:\n{script}\n\n"
-            "Keep the full project folder so updates can download sources and rebuild."
-        )
-        return result
-
-    has_git = _gitAvailable() and os.path.isdir(os.path.join(repo_root, ".git"))
-    if has_git:
-        ensurePublicOrigin(repo_root)
-        remote = _defaultRemote(repo_root)
-        branch = _currentBranch(repo_root)
-        result["remote_name"] = remote
-    else:
-        remote = "origin"
-        branch = PUBLIC_DEFAULT_BRANCH
-        result["remote_name"] = "(GitHub zip / HTTPS)"
-    result["branch"] = branch
-
-    remote_version = None
-    # 1) Anonymous HTTPS (no account, no Git) — preferred for the public repo.
-    https_ver, https_info = fetchPublicAppVersionViaHttps(branch)
-    if https_ver:
-        remote_version = https_ver
-        result["source"] = "https"
-        if https_info and https_info != branch:
-            result["branch"] = https_info
-            branch = https_info
-    elif has_git:
-        # 2) Fall back to local git fetch + show.
-        ok, fetch_out = _fetchRemoteBranch(repo_root, remote, branch)
-        if not ok:
-            result["status"] = "fetch_failed"
-            result["message"] = (
-                "Could not read the latest version from GitHub "
-                f"({PUBLIC_REPO_OWNER}/{PUBLIC_REPO_NAME}).\n\n"
-                f"HTTPS: {https_info}\n"
-                f"Git: {(fetch_out or 'Unknown fetch error')[:400]}"
-            )
-            return result
-
-        ok, remote_file = _runGit(
-            repo_root,
-            ["show", f"{remote}/{branch}:app_version.py"],
-            timeout=30,
-        )
-        if not ok:
-            result["status"] = "no_remote_version"
-            result["message"] = (
-                f"Could not read app_version.py from {remote}/{branch}."
-            )
-            return result
-
-        remote_version = parseAppVersionFromText(remote_file)
-        result["source"] = "git"
-    else:
-        result["status"] = "fetch_failed"
-        result["message"] = (
-            "Could not read the latest version from GitHub "
-            f"({PUBLIC_REPO_OWNER}/{PUBLIC_REPO_NAME}).\n\n"
-            f"{https_info}\n\n"
-            "No Git install is required when the network can reach GitHub."
-        )
-        return result
-
-    if not remote_version:
-        result["status"] = "no_remote_version"
-        result["message"] = "Remote app_version.py has no parsable APP_VERSION."
-        return result
-
-    result["remote"] = remote_version
-    cmp = compareVersions(local_version, remote_version)
-    if cmp is None:
-        result["status"] = "error"
-        result["message"] = "Could not compare version numbers."
-        return result
-
-    if cmp == 0:
-        result["status"] = "up_to_date"
-        result["can_publish"] = False
-        result["message"] = (
-            f"You are on the latest version (v{local_version})."
-        )
-        return result
-
-    if cmp > 0:
-        can_publish = bool(
-            has_git and os.path.isdir(os.path.join(repo_root, ".git"))
-        )
-        result["status"] = "local_ahead"
-        result["can_publish"] = can_publish
-        if can_publish:
-            result["message"] = (
-                f"Your version (v{local_version}) is newer than "
-                f"GitHub (v{remote_version}).\n\n"
-                f"Branch: {branch}\n"
-                f"Repo:   {PUBLIC_REPO_OWNER}/{PUBLIC_REPO_NAME}\n\n"
-                "You can publish this version to GitHub (commit if needed, "
-                "then a normal push — never force-push)."
-            )
-        else:
-            result["message"] = (
-                f"Your version (v{local_version}) is newer than "
-                f"GitHub (v{remote_version}).\n\n"
-                "Publishing requires a Git source checkout (a .git folder) "
-                "and Git installed. Frozen/exe-only installs cannot push."
-            )
-        return result
-
-    if skip_version and skip_version.strip() == remote_version:
-        result["status"] = "skipped"
-        result["message"] = (
-            f"Update to v{remote_version} was skipped earlier."
-        )
-        return result
-
-    result["status"] = "update_available"
-    how = (
-        "download the public zip (no Git install needed)"
-        if not (_gitAvailable() and os.path.isdir(os.path.join(repo_root, ".git")))
-        else "pull the latest public code"
-    )
-    result["message"] = (
-        f"A newer version is available on GitHub.\n\n"
-        f"Current:  v{local_version}\n"
-        f"GitHub:   v{remote_version}\n"
-        f"Repo:     {PUBLIC_REPO_OWNER}/{PUBLIC_REPO_NAME}\n"
-        f"Branch:   {branch}\n\n"
-        f"Update now? This will close the app, {how}, "
-        "rebuild the .exe (scripts\\build.bat), and restart.\n"
-        "No GitHub login is required."
-    )
-    return result
 
 
 # ------------------------------------------------------------
@@ -467,7 +339,7 @@ def getRemoteUrl(repo_root: str) -> str:
 #          None when git status itself failed (state unknown).
 # ------------------------------------------------------------
 def getWorkingTreeDirty(repo_root: str) -> Optional[bool]:
-    ok, status = _runGit(repo_root, ["status", "--porcelain"], timeout=30)
+    ok, status = _runGit(repo_root, ["--no-optional-locks", "status", "--porcelain"], timeout=30)
     if not ok:
         return None
     return bool((status or "").strip())
@@ -563,9 +435,9 @@ def publishLocalVersionToGitHub(
             False,
         )
 
-    from app_version import APP_VERSION
-
-    local_version = APP_VERSION
+    local_version = readSourceVersion(repo_root)
+    if not local_version:
+        return False, "Cannot read the local source version. Publish aborted.", False
     ensurePublicOrigin(repo_root)
     remote = _defaultRemote(repo_root)
     branch = _currentBranch(repo_root)
@@ -658,59 +530,42 @@ def publishLocalVersionToGitHub(
     )
 
 
-# ------------------------------------------------------------
-# Function: launchUpdateAndRebuild
-# Purpose: Start scripts/update-and-rebuild.bat in a new console,
-#          detached so it survives after this process exits.
-# ------------------------------------------------------------
-def launchUpdateAndRebuild(repo_root: str) -> Tuple[bool, str]:
+def launchUpdateAndRebuild(repo_root: str, *, mode="remote", expected_version="", running="") -> Tuple[bool, str]:
+    """Run the project helper after confirmation. It waits for this process to exit."""
     if not repo_root or not os.path.isdir(repo_root):
         return False, "Invalid project root."
-
-    bat = os.path.join(repo_root, "scripts", "update-and-rebuild.bat")
-    script = bat.replace(".bat", ".sh")
-    if os.name == "nt":
-        if not os.path.isfile(bat):
-            return False, f"Missing update script:\n{bat}"
-    elif not os.path.isfile(script):
-        return (
-            False,
-            "This system has no update script.\n"
-            "Run git pull, then restart.",
-        )
-
-    # Only configure origin when Git + .git are available.
-    if _gitAvailable() and os.path.isdir(os.path.join(repo_root, ".git")):
-        ensurePublicOrigin(repo_root)
-
+    if os.name != "nt":
+        return False, "Windows builds only. Run git pull on a clean checkout, then restart."
+    if mode not in ("remote", "local") or compareVersions(expected_version, running) != 1:
+        return False, "No newer version was selected. Check again."
+    if mode == "local" and readSourceVersion(repo_root) != expected_version:
+        return False, "The local source changed. Check again before rebuilding."
+    if mode == "remote" and (Path(repo_root) / ".git").exists() and getWorkingTreeDirty(repo_root) is not False:
+        return False, "The working tree is no longer clean. Save your changes and check again."
+    helper = Path(repo_root) / "scripts/rebuild_windows.py"
+    if not helper.is_file():
+        return False, f"Missing rebuild helper at {helper}"
+    python = Path(repo_root) / ".venv/Scripts/python.exe"
+    interpreter = [str(python)] if python.is_file() else ["py", "-3"]
+    command = [*interpreter, "-E", str(helper), "--mode", mode, "--expected", expected_version,
+               "--running", running, "--wait-pid", str(os.getpid()), "--restart"]
+    env = os.environ.copy()
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    # PyInstaller's bundled DLLs and Qt plugin paths must not leak into the build interpreter.
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        import ctypes
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+        for name in ("QT_PLUGIN_PATH", "QT_QPA_PLATFORM_PLUGIN_PATH"):
+            env.pop(name, None)
+        env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep)
+                                      if not p.lower().startswith(bundle.lower()))
     try:
-        if os.name == "nt":
-            # `start "title" ...` — first quoted arg is the window title.
-            # DETACHED_PROCESS keeps the updater alive after we quit.
-            creationflags = (
-                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
-            )
-            subprocess.Popen(
-                [
-                    "cmd.exe",
-                    "/c",
-                    "start",
-                    "Waypane — Update",
-                    "cmd.exe",
-                    "/c",
-                    bat,
-                ],
-                cwd=repo_root,
-                close_fds=True,
-                creationflags=creationflags,
-            )
-        else:
-            subprocess.Popen(
-                ["bash", script],
-                cwd=repo_root,
-                start_new_session=True,
-            )
+        subprocess.Popen(command, cwd=repo_root, env=env, close_fds=True,
+                         creationflags=subprocess.CREATE_NEW_CONSOLE)
         return True, ""
-    except Exception as exc:
-        return False, str(exc)
+    except OSError as exc:
+        return False, f"Could not start Python for the build. {exc}"
+    finally:
+        if bundle:
+            ctypes.windll.kernel32.SetDllDirectoryW(bundle)

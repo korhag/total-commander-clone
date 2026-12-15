@@ -42,7 +42,7 @@ from libraries_panel import LibrariesPanel
 from workspace import Workspace
 from library_dialogs import LibraryRootDialog
 from field_editor import FieldEditorMixin
-from library_manager import LibraryManager, joinRoot
+from library_manager import LibraryManager, checkRoot, joinRoot, normalizePath
 from settings_manager import SettingsManager
 from windows_shell_clipboard import setFileClipboard, getClipboardDropEffect
 from app_version import APP_VERSION, APP_NAME, getWindowTitle
@@ -83,6 +83,7 @@ from app_updater import (
 )
 from config_backup import _loadSavedGitAuth
 from git_credentials_dialog import GitCredentialsDialog
+from update_dialog import UpdateDialog
 
 
 # ------------------------------------------------------------
@@ -262,6 +263,27 @@ def sanitizeWindowGeometry(geo, min_width=MIN_WINDOW_WIDTH):
 #          right-click menus, drag-and-drop integration, and
 #          settings persistence.
 # ============================================================
+class LibraryLocationThread(QThread):
+    """Probe one requested location independently of a potentially long discovery scan."""
+
+    def __init__(self, library_id, root_id, path, relative, mode, side):
+        super().__init__()
+        self.key = (library_id, root_id)
+        self.root_path = path
+        self.path = joinRoot(path, relative)
+        self.mode = mode
+        self.side = side
+        self.check = None
+        self.available = False
+
+    def run(self):
+        try:
+            self.check = checkRoot(self.root_path, *self.key)
+            self.available = bool(self.check.path and self.path and os.path.isdir(self.path))
+        except (OSError, ValueError):
+            self.available = False
+
+
 class LibraryDiscoveryThread(QThread):
     """Look up root markers and check tagged folders without touching live state."""
 
@@ -272,6 +294,7 @@ class LibraryDiscoveryThread(QThread):
         self.tagged_locations = tagged_locations
         self.result = {}
         self.folder_availability = {}
+        self.rechecked = set()
         self.error = ""
 
     def run(self):
@@ -282,7 +305,7 @@ class LibraryDiscoveryThread(QThread):
                     break
                 root = self.result.get(root_key)
                 if root:
-                    path = joinRoot(root, relative)
+                    path = joinRoot(root.path, relative)
                     self.folder_availability[path] = os.path.isdir(path)
         except Exception as exc:
             self.error = str(exc)
@@ -324,6 +347,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         self._closing = False
         self._library_manager = LibraryManager(settings_manager)
         self._library_worker = None
+        self._location_worker = None
         self._library_discovery_started = False
         self._library_folder_availability = {}
         self._library_counts = {}
@@ -361,6 +385,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         self._state_restore_done = False
         self._post_show_layout_done = False
         self._update_check_worker = None
+        self._update_dialog = None
         self._update_check_manual = False
         self._update_check_publish_intent = False
         self._publish_worker = None
@@ -781,10 +806,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         help_menu.addSeparator()
         self._action_check_updates = QAction("Check for Updates...", self)
         self._action_check_updates.setToolTip(
-            "Check for updates\n\n"
-            "Compare this version to APP_VERSION on GitHub. "
-            "If GitHub is newer, you can pull and rebuild. "
-            "If your version is newer, you can publish to GitHub."
+            "Compare the running app, local source and GitHub. Rebuild locally or download an update."
         )
         self._action_check_updates.triggered.connect(
             lambda: self._startUpdateCheck(manual=True)
@@ -793,7 +815,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         self._action_publish_version = QAction("Publish Version to GitHub...", self)
         self._action_publish_version.setToolTip(
             "Publish version to GitHub\n\n"
-            "If this app’s APP_VERSION is newer than GitHub, commit (if needed) "
+            "If the local source is newer than GitHub, commit (if needed) "
             "and push with a normal (non-force) push. Asks for credentials when required."
         )
         self._action_publish_version.triggered.connect(self._onPublishVersionToGitHub)
@@ -1023,16 +1045,11 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             metrics["center_panel_width"],
             metrics["center_button_size"] + 8,
         )
-        expanded = self.width() - (self._main_splitter.sizes()[0] if hasattr(self, "_main_splitter") else 0) >= 1100 * metrics["layout_scale"]
         for button in (self._btn_copy_dir, self._btn_move_dir):
-            if expanded:
-                button.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-                button.setFixedWidth(max(button.sizeHint().width(), metrics["center_button_size"]))
-            else:
-                button.setToolButtonStyle(Qt.ToolButtonIconOnly)
-        if expanded:
-            width = max(width, self._btn_copy_dir.width() + 8, self._btn_move_dir.width() + 8)
+            button.setToolButtonStyle(Qt.ToolButtonIconOnly)
         self._center_buttons.setFixedWidth(width)
+        if hasattr(self, "_workspace"):
+            self._workspace.docks["tools"].setFixedWidth(width)
 
     # --------------------------------------------------------
     # Method: _applyBottomBarLabels
@@ -1160,6 +1177,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
 
     def _restoreSidebarState(self):
         state = self._settings.getSidebarState()
+        self._libraries_panel.restoreExpansion(state.get("expanded_fields", {}))
         self._sidebar_user_hidden = state.get("hidden") is True
         self._sidebar_opened_while_narrow = False
         width = self._settings.getState("bookmarks_panel_width")
@@ -1215,11 +1233,12 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
     #          open until the window is wide again.
     # --------------------------------------------------------
     def _onToggleSidebar(self, checked):
+        self._workspace.restoreResults()
         if self._workspace.split:
             for key in ("tree", "filters", "results", "bookmarks"):
                 self._workspace.docks[key].setVisible(checked)
             if checked:
-                self._workspace.reveal("tree")
+                self._workspace.reveal("filters")
             return
         self._sidebar_user_hidden = not bool(checked)
         if checked and self._windowIsNarrowForSidebar():
@@ -1238,6 +1257,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             with QSignalBlocker(self._sidebar_tabs):
                 self._sidebar_tabs.setCurrentIndex(index)
         self._onToggleSidebar(True)
+        self._maybeScanLibraries()
 
     # --------------------------------------------------------
     # Method: _persistSidebarVisibility
@@ -1256,6 +1276,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             "active_library_id": library_id,
             "workspace": self._workspace.snapshot(),
             "custom": self._workspace.custom,
+            "expanded_fields": self._libraries_panel.expansionState(),
         })
         self._settings.setState("bookmarks_panel_width", self._sidebar_expanded_width)
         if write:
@@ -1376,8 +1397,9 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         self._bookmarks_panel.addCurrentFolderRequested.connect(self._onAddBookmark)
 
         self._libraries_panel = LibrariesPanel(self)
-        self._libraries_panel.navigateRequested.connect(self._onLibraryNavigateRequested)
-        self._libraries_panel.navigateOtherRequested.connect(self._onLibraryNavigateOther)
+        self._libraries_panel.locationRequested.connect(self._openLibraryLocation)
+        self._libraries_panel.confirmRequested.connect(self._confirmLibraryRoot)
+        self._libraries_panel.markerRequested.connect(partial(self._confirmLibraryRoot, shared=True))
         self._libraries_panel.addLibraryRequested.connect(self._onAddLibrary)
         self._libraries_panel.addRootRequested.connect(self._onAddRoot)
         self._libraries_panel.scanLibrariesRequested.connect(self._onScanLibraries)
@@ -1452,7 +1474,9 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
 
         self._main_splitter.splitterMoved.connect(self._onSidebarSplitterMoved)
 
-        main_layout.addWidget(self._main_splitter, 1)
+        self._workspace_pages = QStackedWidget()
+        self._workspace_pages.addWidget(self._main_splitter)
+        main_layout.addWidget(self._workspace_pages, 1)
 
         self.setCentralWidget(central)
 
@@ -1527,7 +1551,6 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         self._restoreSidebarState()
         self._workspace.load(self._settings.getSidebarState())
         self._libraries_panel.selectionRequested.connect(self._scheduleFollow)
-        self._libraries_panel.openTabRequested.connect(self._openLibraryTab)
         self._libraries_panel.manageRequested.connect(self._manageValues)
         for panel in (self._left_panel, self._right_panel):
             panel.selectionChanged.connect(partial(self._fileSelection, panel))
@@ -1660,6 +1683,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             self._syncPaneActions()
 
     def _setPaneLayout(self, layout):
+        self._workspace.restoreResults()
         if layout == self._pane_layout:
             return
         self._applyPaneLayout(layout)
@@ -1710,7 +1734,8 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             action.setEnabled(both)
         for action in getattr(self, "_two_pane_shortcuts", ()):
             action.setEnabled(both)
-        self._libraries_panel.setOtherPaneAvailable(both)
+        if self._workspace._maxState is None:
+            self._libraries_panel.setOtherPaneAvailable(both)
         self._center_buttons.setEnabled(both)
         if self._workspace.split:
             with QSignalBlocker(self._action_show_sidebar):
@@ -2263,6 +2288,8 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             return ""
         if panel is None:
             return "No active pane"
+        if self.isVisible() and not self._workspace.exposed(panel.panelSide()):
+            return "Show the active file pane first"
         state = self._actionAvailability()
         stack = self._left_stack if panel is self._left_panel else self._right_stack
         if command["scope"] in ("Active pane", "Selection", "Selection → other pane", "Selection → folder") and stack.currentWidget() is not panel:
@@ -3090,9 +3117,10 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         self._showFilePanel(side)
         if not tabs.openInNewTab(path):
             self._showStatus("That folder cannot be opened.")
-            return
+            return False
         self._setActivePanel(panel)
         self._showStatus(f"Opened in a new tab: {path}")
+        return True
 
     # --------------------------------------------------------
     # Method: _refreshQuickView
@@ -3592,13 +3620,14 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
                     self._libraries_panel.selectedLibraryId()
                     or self._settings.getSidebarState().get("active_library_id", "")
                 )
-            libraries = self._library_manager.getLibraries()
+            libraries = self._library_manager.displayLibraries()
             known = {library.get("id", "") for library in libraries}
             if selected_library_id not in known:
                 selected_library_id = libraries[0].get("id", "") if libraries else ""
             folders = []
             fields = []
             suggestions = {}
+            self._library_counts = {}
             if selected_library_id:
                 folders = self._library_manager.findFolders(
                     selected_library_id, folder_availability=self._library_folder_availability,
@@ -3606,7 +3635,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
                 fields = self._library_manager.getFields(selected_library_id)
                 suggestions, self._library_counts = self._library_manager.valueIndex(selected_library_id)
             self._libraries_panel.setData(
-                libraries, folders, fields, suggestions, selected_library_id
+                libraries, folders, fields, suggestions, selected_library_id, self._library_counts
             )
         finally:
             self._reloading_libraries = False
@@ -3618,14 +3647,15 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         if not self._finishEditing():
             self._reloadLibrariesPanel()
             return
+        self._cancelLocation()
         self._reloadLibrariesPanel(library_id)
 
     def _maybeScanLibraries(self):
         if (
             not self._closing
             and not self._library_discovery_started
-            and ((self._workspace.split and any(self._workspace.exposed(key)
-                     for key in ("tree", "filters", "results")))
+            and (self._workspace.exposed("results")
+                 or (self._workspace.split and any(self._workspace.exposed(key) for key in ("tree", "filters")))
                  or (not self._workspace.split and self._sidebar_tabs.isVisible()
                      and not self._sidebar_collapsed and self._sidebar_tabs.currentIndex() == 1))
         ):
@@ -3655,7 +3685,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
 
     def _onLibraryDiscoveryFinished(self):
         thread = self.sender()
-        if thread is not self._library_worker:
+        if thread is None or thread is not self._library_worker:
             return
         self._library_worker = None
         self._libraries_panel.setScanning(False)
@@ -3663,42 +3693,124 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         if thread.error:
             self._showStatus(f"Library scan failed: {thread.error}")
             return
+        # A direct click or confirmation is more recent than the scan it interrupted.
+        for library in thread.snapshot:
+            library["roots"] = [root for root in library["roots"]
+                                if (library["id"], root["id"]) not in thread.rechecked]
         self._library_manager.applyLibraryDiscovery(thread.snapshot, thread.result)
-        self._library_folder_availability = thread.folder_availability
+        for key, relative in thread.tagged_locations:
+            if key in thread.rechecked or key not in thread.result:
+                continue
+            path = joinRoot(thread.result[key].path, relative)
+            if path in thread.folder_availability:
+                self._library_folder_availability[path] = thread.folder_availability[path]
         self._reloadLibrariesPanel()
         offline = sum(not r.get("is_available") for lib in self._library_manager.getLibraries()
                       for r in lib.get("roots", []))
-        self._showStatus(f"Scan finished. {offline} offline roots. Use Locate root to reconnect."
-                         if offline else "Library roots scanned.")
+        unverified = sum(r["connection"] in ("unverified", "conflict")
+                         for lib in self._library_manager.displayLibraries() for r in lib["roots"])
+        self._showStatus(f"Library scan finished. {offline} offline, {unverified} unverified."
+                         if offline or unverified else "Library roots scanned.")
 
     def _resetLibraryDiscovery(self):
+        self._cancelLocation()
         thread, self._library_worker = self._library_worker, None
         retireThread(thread, self._retired_library_threads)
         self._library_discovery_started = False
         self._library_folder_availability = {}
         self._libraries_panel.setScanning(False)
 
-    def _onLibraryNavigateRequested(self, path):
-        if not path or not os.path.isdir(path):
-            self._showStatus("Selected library folder is offline or missing.")
-            return
-        if self._active_panel is None:
-            return
-        self._workspace.reveal(self._active_panel.panelSide())
-        self._showFilePanel(self._active_panel.panelSide())
-        self._active_panel.navigateTo(path)
-        self._showStatus(f"Opened library folder: {path}")
+    def _libraryRoot(self, library_id, root_id):
+        library = self._libraryById(library_id) or {}
+        return next((r for r in library.get("roots", []) if r["id"] == root_id), None)
 
-    def _onLibraryNavigateOther(self, path):
-        other = self._getInactivePanel()
-        if other is None:
+    def _cancelLocation(self):
+        worker, self._location_worker = self._location_worker, None
+        retireThread(worker, self._retired_library_threads)
+
+    def _openLibraryLocation(self, library_id, root_id, relative, mode):
+        self._cancelLocation()
+        root = self._libraryRoot(library_id, root_id)
+        if not root or not root.get("path"):
+            self._showStatus("No saved path. Choose Locate root to connect this folder.")
             return
-        if not path or not os.path.isdir(path):
-            self._showStatus("Selected library folder is offline or missing.")
+        if mode == "other":
+            self._workspace.restoreResults()
+        panel = self._getInactivePanel() if mode == "other" else self._active_panel
+        if panel is None:
+            self._showStatus("Show both file panes to open in the other pane.")
             return
-        self._showFilePanel(other.panelSide())
-        other.navigateTo(path)
-        self._showStatus(f"Opened library folder: {path}")
+        worker = LibraryLocationThread(library_id, root_id, root["path"], relative, mode, panel.panelSide())
+        self._location_worker = worker
+        self._showStatus(f"Checking {worker.path}…")
+        worker.finished.connect(self._locationChecked)
+        worker.start()
+
+    def _locationChecked(self):
+        worker = self.sender()
+        if worker is None or worker is not self._location_worker or self._closing:
+            return
+        self._location_worker = None
+        worker.deleteLater()
+        root = self._libraryRoot(*worker.key)
+        if not root or root.get("path") != worker.root_path or not worker.check:
+            self._showStatus("Location changed or unavailable. Select the folder again.")
+            return
+        if self._library_worker:
+            self._library_worker.rechecked.add(worker.key)
+        path = worker.path
+        changed = (root.get("marker_state") != worker.check.state or
+                   self._library_folder_availability.get(path, True) != worker.available)
+        self._library_folder_availability[path] = worker.available
+        if changed:
+            snapshot = [{"id": worker.key[0], "roots": [root]}]
+            self._library_manager.applyLibraryDiscovery(snapshot, {worker.key: worker.check})
+            self._reloadLibrariesPanel()
+        if not worker.available:
+            reason = "Folder missing or inaccessible" if worker.check.path else "Root offline"
+            self._showStatus(f"{reason}. Retry or locate the root. {path or worker.root_path}")
+            return
+        if not self._paneIsShown(worker.side):
+            self._showStatus("The destination pane was hidden. Select a folder again.")
+            return
+        panel = self._paneWidgets(worker.side)[0]
+        self._workspace.reveal(worker.side)
+        self._showFilePanel(worker.side)
+        if worker.mode == "tab":
+            if not self._openInNewTab(panel, path):
+                return
+        elif normalizePath(panel.currentPath()) != normalizePath(path) and not panel.navigateTo(path):
+            self._showStatus(f"Could not open {path}")
+            return
+        if worker.check.state == "conflict":
+            self._showStatus(f"Marker belongs to a different root. Fields are locked. {path}")
+        elif self._library_manager.connection(worker.key[0], self._libraryRoot(*worker.key)) == "unverified":
+            self._showStatus(f"Unverified root. Confirm its location to edit fields. {path}")
+        else:
+            self._showStatus(f"Opened library folder: {path}")
+
+    def _confirmLibraryRoot(self, library_id, root_id, *, shared=False, path=None):
+        root = self._libraryRoot(library_id, root_id)
+        if not root:
+            return False
+        path = path or root.get("path")
+        title = "Create shared marker" if shared else "Confirm location"
+        prompt = ("Create .tcc_library_root.json here so other computers can identify this root?"
+                  if shared else "Use this folder for Library fields on this computer? No shared files will change.")
+        if not path or QMessageBox.question(
+                self, title, f"{prompt}\n\n{root['name']}\n{path}",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) != QMessageBox.Yes:
+            return False
+        if not self._library_manager.confirmRoot(library_id, root_id, path, shared=shared):
+            QMessageBox.warning(self, title, "Could not confirm this location. Check access, duplicate paths "
+                                "and conflicting markers. Existing markers cannot be replaced.")
+            return False
+        self._cancelLocation()
+        if self._library_worker:
+            self._library_worker.rechecked.add((library_id, root_id))
+        self._reloadLibrariesPanel()
+        self._showStatus("Shared marker created." if shared else "Location confirmed on this computer.")
+        return True
 
     def _activeFolderCandidate(self):
         if not self._active_panel:
@@ -3772,13 +3884,15 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             values.get("library_id", ""),
             root_path,
             root_name=values.get("root_name", ""),
+            local_only=True,
         )
         if result is None:
             QMessageBox.warning(self, "Library", "Could not add that root.")
             return
         self._reloadLibrariesPanel(result["library"]["id"])
-        if result["root"].get("marker_warning"):
-            QMessageBox.warning(self, "Library", "Root saved by path only. The marker belongs to another library or cannot be written. Automatic relocation is unavailable.")
+        if result["root"].get("marker_state") == "conflict":
+            QMessageBox.warning(self, "Library", "This marker belongs to another root. You can browse the "
+                                "folder, but editing is blocked until you locate the correct root.")
         self._showStatus(
             f"Added root to {result['library'].get('name', 'Library')}: {result['root'].get('path', '')}"
         )
@@ -3843,16 +3957,8 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         chosen = QFileDialog.getExistingDirectory(self, "Locate root", start)
         if not chosen:
             return
-        located = self._library_manager.locateRoot(library_id, root_id, chosen)
-        if located is None:
-            QMessageBox.warning(
-                self,
-                "Locate root",
-                "Choose a writable folder without a conflicting library marker.",
-            )
-            return
-        self._reloadLibrariesPanel(library_id)
-        self._showStatus(f"Root location updated: {located.get('path', '')}")
+        if self._confirmLibraryRoot(library_id, root_id, path=chosen):
+            self._onScanLibraries()
 
     def _onRemoveRoot(self, library_id, root_id):
         if not self._finishEditing():
@@ -4582,9 +4688,11 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
     # About Dialog
     # --------------------------------------------------------
     def _onAbout(self):
-        QMessageBox.about(
-            self,
-            f"About {APP_NAME}",
+        QMessageBox.about(self, f"About {APP_NAME}", self.aboutText())
+
+    @staticmethod
+    def aboutText():
+        return (
             f"{APP_NAME}\n"
             f"Version {APP_VERSION}\n\n"
             "A modern dual-pane file manager.\n\n"
@@ -4596,6 +4704,8 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
     # Updates (Git remote APP_VERSION → pull + rebuild / publish)
     # --------------------------------------------------------
     def _startUpdateCheck(self, manual=False, publish_intent=False):
+        if self._closing or self._update_dialog is not None:
+            return
         if self._update_check_worker is not None and self._update_check_worker.isRunning():
             if manual or publish_intent:
                 self._showStatus("Update check already running…")
@@ -4607,7 +4717,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             self._showStatus(
                 "Checking GitHub to publish…"
                 if publish_intent
-                else "Checking Git for updates…"
+                else "Checking local source and GitHub…"
             )
 
         skip = ""
@@ -4615,6 +4725,8 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             skip = self._settings.getSetting("skip_update_version", "") or ""
 
         project_root = getattr(self._settings, "_project_root", None)
+        if self._update_check_worker is not None:
+            self._update_check_worker.deleteLater()
         worker = UpdateCheckWorker(
             project_root,
             APP_VERSION,
@@ -4629,107 +4741,42 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         self._startUpdateCheck(manual=True, publish_intent=True)
 
     def _onUpdateCheckResult(self, result):
+        if self._closing:
+            return
         manual = self._update_check_manual
         publish_intent = self._update_check_publish_intent
         self._update_check_publish_intent = False
-        status = (result or {}).get("status", "error")
-        message = (result or {}).get("message", "")
-        remote = (result or {}).get("remote", "")
-        repo_root = (result or {}).get("repo_root", "")
-        can_publish = bool((result or {}).get("can_publish"))
-
-        if status == "update_available":
-            if publish_intent:
-                QMessageBox.information(
-                    self,
-                    "Publish Version to GitHub",
-                    "GitHub already has a newer or equal version.\n\n"
-                    + (message or f"Remote: v{remote}"),
-                )
-                return
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Information)
-            box.setWindowTitle("Update available")
-            box.setText(message)
-            update_btn = box.addButton("Update now", QMessageBox.AcceptRole)
-            later_btn = box.addButton("Later", QMessageBox.RejectRole)
-            skip_btn = box.addButton("Skip this version", QMessageBox.DestructiveRole)
-            box.setDefaultButton(later_btn)
-            box.exec_()
-            clicked = box.clickedButton()
-            if clicked is update_btn:
-                self._beginUpdateAndRebuild(repo_root)
-            elif clicked is skip_btn and remote:
-                self._settings.setSetting("skip_update_version", remote)
-                self._settings.saveSettings()
-                self._showStatus(f"Skipped update to v{remote}.")
-            else:
-                self._showStatus("Update postponed.")
-            return
-
-        if status == "local_ahead":
-            if not manual:
-                return
-            if not can_publish:
-                QMessageBox.warning(
-                    self,
-                    "Publish Version to GitHub"
-                    if publish_intent
-                    else "Local version is ahead",
-                    message
-                    or "Cannot publish: need a Git source checkout and Git installed.",
-                )
-                return
-            if publish_intent:
+        status = result.get("status")
+        if publish_intent:
+            if result.get("can_publish"):
                 self._offerPublishToGitHub(result)
-                return
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Information)
-            box.setWindowTitle("Local version is ahead")
-            box.setText(message)
-            publish_btn = box.addButton(
-                "Publish to GitHub…", QMessageBox.AcceptRole
-            )
-            box.addButton("Close", QMessageBox.RejectRole)
-            box.setDefaultButton(publish_btn)
-            box.exec_()
-            if box.clickedButton() is publish_btn:
-                self._offerPublishToGitHub(result)
-            return
-
-        if status == "skipped" and not manual:
-            return
-
-        if not manual:
-            # Stay quiet on automatic startup checks unless an update exists.
-            return
-
-        title = (
-            "Publish Version to GitHub"
-            if publish_intent
-            else "Check for Updates"
-        )
-        if status == "up_to_date":
-            if publish_intent:
-                QMessageBox.information(
-                    self,
-                    title,
-                    "Local and GitHub versions match "
-                    f"(v{(result or {}).get('local', APP_VERSION)}). "
-                    "Nothing to publish.",
-                )
             else:
-                QMessageBox.information(self, title, message or "You are up to date.")
-        else:
-            QMessageBox.warning(
-                self,
-                title,
-                message or "Could not check for updates.",
-            )
+                reason = result.get("remote_error") or result.get("blocked")
+                if not reason:
+                    reason = ("Publishing requires a Git checkout with newer source code. "
+                              f"Local source v{result.get('source_version')} · GitHub v{result.get('remote')}")
+                QMessageBox.information(self, "Publish Version to GitHub", reason)
+            return
+        if not manual and status not in ("rebuild_available", "update_available"):
+            return
+        self._showStatus(result.get("message", "Update check finished."))
+        self._update_dialog = dialog = UpdateDialog(result, self)
+        dialog.exec_()
+        self._update_dialog = None
+        action = dialog.action
+        dialog.deleteLater()
+        if action == "retry":
+            self._startUpdateCheck(manual=True)
+        elif action == "skip" and result.get("remote"):
+            self._settings.setSetting("skip_update_version", result["remote"])
+            self._settings.saveSettings()
+            self._showStatus(f"Skipped update to v{result['remote']}.")
+        elif action in ("local", "remote"):
+            self._beginUpdateAndRebuild(result, action)
 
     def _offerPublishToGitHub(self, result):
-        repo_root = (result or {}).get("repo_root", "")
-        local_v = (result or {}).get("local", APP_VERSION)
+        repo_root = result.get("repo_root", "")
+        local_v = result.get("source_version", "")
         remote_v = (result or {}).get("remote", "")
         if not repo_root:
             QMessageBox.warning(
@@ -4833,46 +4880,31 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         )
         self._showStatus("Publish failed.")
 
-    def _beginUpdateAndRebuild(self, repo_root):
-        if not repo_root:
-            QMessageBox.warning(
-                self,
-                "Update",
-                "No Git project root was found for the update script.",
-            )
+    def _beginUpdateAndRebuild(self, result, mode):
+        local = mode == "local"
+        expected = result["source_version" if local else "remote"]
+        title = "Rebuild local" if local else "Download and update"
+        if local:
+            detail = "Use the files in this project, including uncommitted changes. GitHub will stay unchanged."
+        elif result.get("git_checkout"):
+            detail = "Fast-forward the clean main branch from GitHub, then build the downloaded source."
+        else:
+            detail = "Download the GitHub source ZIP and back up the files it replaces in this project."
+        prompt = (f"Close Waypane, build v{expected} and restart?\n\n{detail}\n\n"
+                  f"{result['repo_root']}\n\nThe previous build will be kept for recovery.")
+        if QMessageBox.question(self, title, prompt, QMessageBox.Yes | QMessageBox.No,
+                                QMessageBox.No) != QMessageBox.Yes:
             return
-
-        reply = QMessageBox.question(
-            self,
-            "Update and rebuild",
-            "The app will close now.\n\n"
-            "A console window will get the latest public sources "
-            "(git pull, or GitHub zip if Git is not installed), rebuild with "
-            "scripts\\build.bat, and start the new version.\n\n"
-            "No GitHub login is required. Continue?",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.Yes,
-        )
-        if reply != QMessageBox.Yes:
+        if not self._finishEditing() or not self._stopTransfersForClose():
             return
-
-        # Clear skip so a failed update can prompt again next time.
-        self._settings.setSetting("skip_update_version", "")
-        try:
-            self._settings.saveAll()
-        except Exception:
-            try:
-                self._settings.saveSettings()
-            except Exception:
-                pass
-
-        ok, err = launchUpdateAndRebuild(repo_root)
+        ok, error = launchUpdateAndRebuild(result["repo_root"], mode=mode,
+                                           expected_version=expected, running=APP_VERSION)
         if not ok:
-            QMessageBox.warning(self, "Update", err or "Could not start the update script.")
+            QMessageBox.warning(self, title, error)
             return
-
-        self._showStatus("Updater started — closing…")
-        QTimer.singleShot(200, QApplication.instance().quit)
+        if not local:
+            self._settings.setSetting("skip_update_version", "")
+        self.close()
 
     # --------------------------------------------------------
     # Utility
@@ -5099,7 +5131,10 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
         except TypeError:
             pass
         if worker.isRunning():
-            worker.wait(UPDATE_CHECK_SHUTDOWN_WAIT_MS)
+            worker.setParent(None)
+            retired = set()
+            retireThread(worker, retired)
+            waitForThreads(retired, UPDATE_CHECK_SHUTDOWN_WAIT_MS)
 
     # --------------------------------------------------------
     # Window Close: Save State
@@ -5109,6 +5144,7 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             event.ignore()
             return
         self._closing = True
+        self._workspace.restoreResults()
         if self._viewer_window is not None:
             self._viewer_window.close()
         self._left_quick_view.clear()

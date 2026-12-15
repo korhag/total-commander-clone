@@ -1377,6 +1377,18 @@ def getThemeStylesheet(palette, font_size_pt=10, metrics=None):
         background-color: {c['active_border']};
         border-color: {c['active_border']};
     }}
+    QFrame#updateVersions {{
+        background-color: {c['panel_bg']};
+        border: 1px solid {c['border']};
+        border-radius: {m['radius_lg']}px;
+    }}
+    QFrame#updateVersions QLabel {{
+        background: transparent;
+    }}
+    QPushButton#buildAction {{
+        font-weight: bold;
+        border: 1px solid {c['active_border']};
+    }}
     QLabel#sectionLabel {{
         font-weight: bold;
         background: transparent;
@@ -1421,6 +1433,10 @@ def getThemeStylesheet(palette, font_size_pt=10, metrics=None):
     QTabWidget#sidebarTabs QTabBar::tab {{
         min-width: {m['sidebar_tab_min_width']}px;
         padding: {m['tab_pad_v']}px {m['tab_pad_h_sidebar']}px;
+    }}
+    QMainWindow#workspaceHost > QTabBar::tab, QTabWidget#libraryTabs QTabBar::tab {{
+        min-width: 0px;
+        padding: {m['tab_pad_v']}px 9px;
     }}
     QTabBar::tab:selected {{
         background-color: {c['base']};
@@ -1754,6 +1770,14 @@ def getThemeStylesheet(palette, font_size_pt=10, metrics=None):
         border: 1px solid {c['border']};
         border-radius: {m['radius_lg']}px;
         outline: none;
+    }}
+    QToolButton#libraryFieldToggle {{
+        font-weight: bold;
+        border: none;
+        background-color: transparent;
+    }}
+    QToolButton#libraryFieldToggle:hover, QToolButton#libraryFieldToggle:focus {{
+        background-color: {c['hover']};
     }}
     QListWidget#libraryResults {{
         alternate-background-color: {c['mantle']};

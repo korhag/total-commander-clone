@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-15
+
+### Added
+
+- **Check for Updates**: Compare the running app, local source and GitHub versions side by side. See the project folder, branch and last check time.
+- **Rebuild local**: Build newer local changes on Windows even when GitHub is unavailable. Verify the new app before switching and keep the previous build for recovery.
+
+### Fixed
+
+- **Update source**: Check korhag/waypane on GitHub and distinguish unpublished local changes from a published update. Protect uncommitted work when updating from GitHub.
+
+## [0.29.0] - 2026-12-15
+
+### Added
+
+- **One-click navigation**: Open a root or saved folder in the active pane. Use Ctrl or Shift to select several results, or right-click to copy a path, open another tab or use the other pane.
+- **Local connections**: Confirm a root on this computer to edit fields without writing to the shared drive. Create a shared marker separately when needed.
+
+### Changed
+
+- **Library workspace**: Start with Filters and Roots as tabs, switch libraries directly from Filters and keep the results list visible.
+
+### Fixed
+
+- **Missing markers**: Browse reachable folders even when their root marker is missing. See which locations need confirmation, retry unavailable folders and identify conflicting markers.
+
+## [0.28.0] - 2026-12-15
+
+### Added
+
+- **Library filters**: Expand a field to check saved values and see how many folders use each one. Search the choices or choose Contains for a partial match.
+- **Folder results**: Drag the list out of the sidebar, expand it into a full-height column or maximize it temporarily. Press Escape to return to your layout.
+
+### Changed
+
+- **Library counts**: Distinguish all saved folders from filtered results and show how many are offline.
+- **Transfer controls**: Keep the strip between file panes one icon wide, with a small drag grip and a right-click menu.
+
 ## [0.27.0] - 2026-12-15
 
 ### Added

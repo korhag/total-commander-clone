@@ -26,7 +26,7 @@ param(
 
     [string] $Owner = "korhag",
 
-    [string] $Repo = "total-commander-clone"
+    [string] $Repo = "waypane"
 )
 
 Set-StrictMode -Version Latest
@@ -63,7 +63,7 @@ if (-not $srcRoot) {
 Write-Host "==> Merging into project (preserving dist, .venv, local git data)..." -ForegroundColor Cyan
 # Exclude build outputs, venv, local git, editor, and machine backups.
 $xd = @(".git", "dist", "dist_build", "dist_build_signed", ".venv", "venv", "__pycache__", ".cursor", "backup", ".idea", ".vscode")
-$xf = @(".git-account.json", ".git-account.pat", ".waypane-signing.json")
+$xf = @(".git-account.json", ".git-account.pat", ".waypane-signing.json", "state.json", "settings.json", "bookmarks.json")
 
 $robolog = Join-Path $tempRoot "robocopy.log"
 $args = @(

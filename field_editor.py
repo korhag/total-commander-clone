@@ -30,11 +30,6 @@ class FieldEditorMixin:
                 QMessageBox.warning(self, "Manage values", "Could not remove this value.")
             self._reloadLibrariesPanel(lid)
 
-    def _openLibraryTab(self, path):
-        if path and os.path.isdir(path):
-            self._workspace.reveal(self._active_panel.panelSide())
-            self._openInNewTab(self._active_panel, path)
-
     def _filePaths(self, panel):
         if not panel or panel.isInArchive():
             return []
@@ -53,6 +48,8 @@ class FieldEditorMixin:
             self._follow.start()
 
     def _followSelection(self):
+        if self._editor and self._editor.dirty():
+            return
         if self._workspace.exposed("editor") and not self._closing:
             self._onEditFolderFields(self._pending_paths, follow=True)
 
@@ -163,9 +160,23 @@ class FieldEditorMixin:
                 lid = self._libraries_panel.selectedLibraryId()
         library = self._libraryById(lid)
         targets, maps = [], []
+        checked = set()
         for path in paths:
             ctx = manager.resolveFolderContext(path, lid) if library else None
             if ctx:
+                root = ctx["root"]
+                if root["id"] not in checked:
+                    state = manager.connection(lid, root, live=True)
+                    if state not in ("local", "connected"):
+                        if follow:
+                            return
+                        if state == "conflict":
+                            QMessageBox.warning(self, "Edit Fields", "This marker belongs to another root. "
+                                                "Use Locate root to choose the correct folder.")
+                            return
+                        if state != "unverified" or not self._confirmLibraryRoot(lid, root["id"]):
+                            return
+                    checked.add(root["id"])
                 key = ctx["folder_key"]
                 targets.append((path, key))
                 maps.append(manager.getFolderTags().get(key, {}).get("fields", {}))

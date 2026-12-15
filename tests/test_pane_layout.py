@@ -12,7 +12,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
 from file_manager_app import FileManagerApp
-from library_manager import LibraryManager
+from library_manager import LibraryManager, RootCheck
 from settings_manager import SettingsManager
 
 
@@ -234,7 +234,7 @@ class TestPaneLayout(unittest.TestCase):
             worker_thread.append(QThread.currentThread())
             started.set()
             finish.wait(2)
-            return {(library["id"], root["id"]): str(self.left)}
+            return {(library["id"], root["id"]): RootCheck(str(self.left), "connected")}
 
         with mock.patch.object(LibraryManager, "discoverLibraryRoots", autospec=True, side_effect=discover):
             window = self._window(size=(1000, 620))

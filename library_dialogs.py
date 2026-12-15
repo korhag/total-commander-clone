@@ -197,8 +197,8 @@ class LibraryRootDialog(QDialog):
         form.addRow("Root folder:", root_row)
 
         hint = QLabel(
-            "This folder becomes a root of the library. "
-            "Folders inside it can have fields."
+            "Confirm this folder on this computer. Waypane saves fields locally. "
+            "You can create a shared marker later from the Roots tab."
         )
         hint.setWordWrap(True)
 

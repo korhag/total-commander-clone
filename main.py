@@ -166,15 +166,18 @@ def resolveAppIconPath(base_path):
 #          applies the dark theme, and launches the main window.
 # ------------------------------------------------------------
 def main():
-    installCrashLogging()
+    verifying = len(sys.argv) == 3 and sys.argv[1] == "--verify-build"
+    if not verifying:
+        installCrashLogging()
     configureWindowsTaskbarIdentity()
     configureFrozenQtEnvironment()
 
     frozen = getattr(sys, "frozen", False)
-    appendDiagnosticLog(
-        "startup.log",
-        f"Starting {APP_VERSION} frozen={frozen} argv={sys.argv!r}",
-    )
+    if not verifying:
+        appendDiagnosticLog(
+            "startup.log",
+            f"Starting {APP_VERSION} frozen={frozen} argv={sys.argv!r}",
+        )
 
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
@@ -193,6 +196,27 @@ def main():
     app._system_palette = QPalette(app.palette())
 
     base_path = getBasePath()
+    if verifying:
+        # Staging must start with the real Windows Qt plugins, without touching the user's profile.
+        import tempfile
+        from app_version import getWindowTitle
+        with tempfile.TemporaryDirectory() as profile:
+            settings = SettingsManager(profile, enable_backup=False, project_root=base_path)
+            settings.setSetting("check_for_updates_on_startup", False)
+            settings.setSetting("cache_recursive_scans", False)
+            for key in ("default_left_path", "default_right_path"):
+                settings.setSetting(key, profile)
+            applyTheme(app, "dark", 10, 100)
+            window = FileManagerApp(settings)
+            window.setAttribute(Qt.WA_DontShowOnScreen)
+            window.show()
+            app.processEvents()
+            valid = (app.applicationVersion() == APP_VERSION == sys.argv[2]
+                     and window.windowTitle() == getWindowTitle()
+                     and f"Version {APP_VERSION}" in window.aboutText())
+            window.close()
+        sys.exit(0 if valid else 1)
+
     config_path = getConfigPath()
     if frozen and not os.path.isdir(config_path):
         os.makedirs(config_path, exist_ok=True)

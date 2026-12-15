@@ -13,6 +13,7 @@ import unicodedata
 import uuid
 from collections import deque
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 from app_version import APP_VERSION
 
@@ -108,7 +109,8 @@ def joinRoot(root_path, relative_path):
         return ""
     if not rel:
         return displayPath(root_path)
-    return displayPath(os.path.join(root_path, *rel.split("/")))
+    path = displayPath(os.path.join(root_path, *rel.split("/")))
+    return path if isPathInsideRoot(path, root_path) else ""
 
 
 # ------------------------------------------------------------
@@ -117,12 +119,18 @@ def joinRoot(root_path, relative_path):
 #          found inside any value. Several fields match only
 #          when every field matches.
 # ------------------------------------------------------------
-def matchesFolderFilters(field_map, filters):
-    for field_id, terms in (filters or {}).items():
-        usable = [term for term in (terms or []) if str(term).strip()]
-        if not usable:
+def matchesFolderFilters(field_map, filters, exact=None):
+    """Checked keys and substring terms are alternatives within each field."""
+    exact = exact or {}
+    filters = filters or {}
+    for field_id in filters.keys() | exact.keys():
+        keys = exact.get(field_id)
+        usable = [term for term in filters.get(field_id) or [] if str(term).strip()]
+        if not keys and not usable:
             continue
         values = (field_map or {}).get(field_id, [])
+        if keys and any(valueKey(v) in keys for v in values):
+            continue
         if not any(_termMatchesAny(term, values) for term in usable):
             return False
     return True
@@ -279,11 +287,30 @@ def readLibraryMarker(root_path):
     try:
         with open(marker_path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
-    except (IOError, json.JSONDecodeError):
+    except (IOError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
     return data
+
+
+class RootCheck(NamedTuple):
+    path: str
+    state: str
+
+
+def checkRoot(path, library_id, root_id):
+    """Reachability is independent of marker identity. Never write during a check."""
+    if not path or not os.path.isdir(path):
+        return RootCheck("", "offline")
+    marker = readLibraryMarker(path)
+    if marker is None:
+        state = "unverified"
+    elif (marker.get("library_id"), marker.get("root_id")) == (library_id, root_id):
+        state = "connected"
+    else:
+        state = "conflict"
+    return RootCheck(path, state)
 
 
 # ------------------------------------------------------------
@@ -372,9 +399,21 @@ class LibraryManager:
         for field in library["fields"]:
             field["values"] = list(choices[field["id"]].values())
 
-    def _commit(self, libraries, tags):
+    def _localRoots(self):
+        return self._settings.getState("local_library_roots", {}) if hasattr(self._settings, "getState") else {}
+
+    def _commit(self, libraries, tags, *, confirm=None, replacing=None):
         if hasattr(self._settings, "commitLibraryState"):
-            return self._settings.commitLibraryState(libraries, tags)
+            local = {}
+            saved = self._localRoots()
+            for library in libraries:
+                lid = library["id"]
+                for root in library.get("roots", []):
+                    rid, path = root["id"], normalizePath(root.get("path"))
+                    if path and ((lid, rid) == confirm or
+                                 (lid != replacing and saved.get(lid, {}).get(rid) == path)):
+                        local.setdefault(lid, {})[rid] = path
+            return self._settings.commitLibraryState(libraries, tags, local)
         self._settings.setLibraries(libraries)
         self._settings.setFolderTags(tags)
         return self._settings.saveState() is not False
@@ -497,7 +536,7 @@ class LibraryManager:
     # Purpose: Attach a folder to an existing library and write
     #          the marker used to find it later.
     # --------------------------------------------------------
-    def addRoot(self, library_id, root_path, root_name=""):
+    def addRoot(self, library_id, root_path, root_name="", *, local_only=False):
         root_path = displayPath(root_path)
         if not library_id or not root_path or not os.path.isdir(root_path):
             return None
@@ -505,27 +544,24 @@ class LibraryManager:
         if library is None:
             return None
 
-        root_name = (root_name or "").strip()
-        for existing in library.get("roots", []):
-            if normalizePath(existing.get("path", "")) == normalizePath(root_path):
-                existing["is_available"] = True
-                existing["last_seen_path"] = root_path
-                if root_name:
-                    existing["name"] = root_name
-                existing["marker_warning"] = not self._writeMarker(root_path, library, existing)
-                self._saveLibraries(self.getLibraries())
-                return {"library": library, "root": existing}
-
-        root = {
-            "id": str(uuid.uuid4()),
-            "name": root_name or os.path.basename(root_path) or library.get("name", "Root"),
-            "path": root_path,
-            "last_seen_path": root_path,
-            "is_available": True,
-        }
-        library.setdefault("roots", []).append(root)
-        root["marker_warning"] = not self._writeMarker(root_path, library, root)
-        self._saveLibraries(self.getLibraries())
+        # Stage confirmation and the root together. Adding from the UI is local by default.
+        libraries = copy.deepcopy(self.getLibraries())
+        library = next(lib for lib in libraries if lib["id"] == library_id)
+        root = next((r for r in library["roots"]
+                     if normalizePath(r.get("path")) == normalizePath(root_path)), None)
+        if root is None:
+            root = {"id": str(uuid.uuid4()), "name": os.path.basename(root_path) or library["name"]}
+            library["roots"].append(root)
+        if (root_name or "").strip():
+            root["name"] = root_name.strip()
+        root.update(path=root_path, last_seen_path=root_path, is_available=True)
+        if not local_only:
+            root["marker_warning"] = not self._writeMarker(root_path, library, root)
+        state = checkRoot(root_path, library_id, root["id"]).state
+        root["marker_state"] = state
+        confirm = (library_id, root["id"]) if local_only and state == "unverified" else None
+        if not self._commit(libraries, self.getFolderTags(), confirm=confirm):
+            return None
         return {"library": library, "root": root}
 
     # --------------------------------------------------------
@@ -568,7 +604,7 @@ class LibraryManager:
             return None
         root["name"] = name
         self._saveLibraries(self.getLibraries())
-        if root.get("path") and os.path.isdir(root.get("path", "")):
+        if self.connection(library_id, root, live=True) == "connected":
             self._writeMarker(root["path"], library, root)
         return root
 
@@ -590,6 +626,48 @@ class LibraryManager:
         tags = {key: r for key, r in self.getFolderTags().items()
                 if not isinstance(r, dict) or (r.get("library_id"), r.get("root_id")) != (library_id, root_id)}
         return self._commit(libraries, tags)
+
+    def connection(self, library_id, root, *, live=False):
+        path = root.get("path", "")
+        state = (checkRoot(path, library_id, root["id"]).state if live else
+                 root.get("marker_state", "checking" if root.get("is_available") else "offline"))
+        if state == "unverified" and path:
+            if self._localRoots().get(library_id, {}).get(root["id"]) == normalizePath(path):
+                return "local"
+        return state
+
+    def displayLibraries(self):
+        libraries = copy.deepcopy(self.getLibraries())
+        for library in libraries:
+            for root in library.get("roots", []):
+                root["connection"] = self.connection(library["id"], root)
+        return libraries
+
+    def confirmRoot(self, library_id, root_id, path, *, shared=False):
+        """Remember exactly this path. Only an explicit shared request creates a marker."""
+        path = displayPath(path)
+        libraries = copy.deepcopy(self.getLibraries())
+        library = next((lib for lib in libraries if lib["id"] == library_id), None)
+        root = self._findRoot(library, root_id)
+        check = checkRoot(path, library_id, root_id)
+        if not root or check.state in ("offline", "conflict"):
+            return False
+        if any(r["id"] != root_id and normalizePath(r.get("path")) == normalizePath(path)
+               for r in library["roots"]):
+            return False
+        if shared and check.state != "connected":
+            if not self._writeMarker(path, library, root, create_only=True):
+                return False
+            check = checkRoot(path, library_id, root_id)
+            if check.state != "connected":
+                return False
+        root.update(path=path, last_seen_path=path, is_available=True, marker_state=check.state)
+        root.pop("marker_warning", None)
+        tags = copy.deepcopy(self.getFolderTags())
+        for record in tags.values():
+            if (record.get("library_id"), record.get("root_id")) == (library_id, root_id):
+                record["resolved_path"] = joinRoot(path, record.get("relative_path", ""))
+        return self._commit(libraries, tags, confirm=(library_id, root_id) if not shared else None)
 
     # --------------------------------------------------------
     # Method: locateRoot
@@ -617,6 +695,7 @@ class LibraryManager:
         root["path"] = new_path
         root["last_seen_path"] = new_path
         root["is_available"] = True
+        root["marker_state"] = "connected"
         self._saveLibraries(self.getLibraries())
         self._refreshResolvedFolderPaths()
         return root
@@ -726,10 +805,16 @@ class LibraryManager:
             after[fid] = [known[fid].setdefault(valueKey(v), v) for v in _cleanValues(values)]
         for field in library["fields"]:
             field["values"] = list(known[field["id"]].values())
+        checked = set()
         for path, key in targets:
             context = self.resolveFolderContext(path, library_id)
             if not context or context["folder_key"] != key:
                 return False
+            root = context["root"]
+            if root["id"] not in checked:
+                if self.connection(library_id, root, live=True) not in ("connected", "local"):
+                    return False
+                checked.add(root["id"])
             record = dict(tags.get(key, {}))
             # Resolve new input against this folder too, preserving local historical spellings.
             existing = record.get("fields", {})
@@ -754,7 +839,7 @@ class LibraryManager:
     # --------------------------------------------------------
     def setFolderFields(self, folder_path, library_id, fields, note=None):
         context = self.resolveFolderContext(folder_path, library_id)
-        if context is None:
+        if context is None or self.connection(library_id, context["root"], live=True) not in ("connected", "local"):
             return None
 
         allowed = {field.get("id") for field in context["library"].get("fields", [])}
@@ -869,11 +954,11 @@ class LibraryManager:
                 continue
 
             rel_path = storeRelativePath(record.get("relative_path", ""))
-            root_path = displayPath(root.get("path", "")) if root.get("is_available") else ""
-            resolved_path = joinRoot(root_path, rel_path) if root_path else ""
-            available = bool(root_path)
+            root_path = displayPath(root.get("path", ""))
+            resolved_path = joinRoot(root_path, rel_path)
+            available = bool(root.get("is_available") and resolved_path)
             if available:
-                path = resolved_path or root_path
+                path = resolved_path
                 available = (
                     os.path.isdir(path) if folder_availability is None else folder_availability.get(path, True)
                 )
@@ -901,6 +986,7 @@ class LibraryManager:
                 "relative_path": rel_path,
                 "resolved_path": resolved_path,
                 "is_available": available,
+                "connection": self.connection(library["id"], root),
                 "fields": field_rows,
                 "field_map": {field_id: list(values) for field_id, values in field_map.items()},
                 "note": record.get("note", ""),
@@ -1092,7 +1178,7 @@ class LibraryManager:
             }
         self._seedValues(library, [r for r in folder_tags.values()
                                    if isinstance(r, dict) and r.get("library_id") == library_id])
-        if not self._commit(libraries, folder_tags):
+        if not self._commit(libraries, folder_tags, replacing=library_id):
             return None
         if refresh:
             self.refreshLibraries()
@@ -1125,8 +1211,9 @@ class LibraryManager:
                 key = (library.get("id", ""), root.get("id", ""))
                 if key not in scanned_paths or scanned_paths[key] != root.get("path", ""):
                     continue
-                resolved_path = discovered.get(key, "")
-                updated = {"is_available": bool(resolved_path)}
+                check = discovered.get(key, RootCheck("", "offline"))
+                resolved_path = check.path
+                updated = {"is_available": bool(resolved_path), "marker_state": check.state}
                 if resolved_path:
                     updated.update(path=resolved_path, last_seen_path=resolved_path)
                 if any(root.get(name) != value for name, value in updated.items()):
@@ -1254,7 +1341,7 @@ class LibraryManager:
     # --------------------------------------------------------
     # Internal: write marker file to a root
     # --------------------------------------------------------
-    def _writeMarker(self, root_path, library, root):
+    def _writeMarker(self, root_path, library, root, *, create_only=False):
         marker_path = os.path.join(root_path, LIBRARY_MARKER_FILENAME)
         if os.path.lexists(marker_path):
             existing = readLibraryMarker(root_path) or {}
@@ -1268,7 +1355,7 @@ class LibraryManager:
             "root_name": root.get("name", ""),
         }
         try:
-            with open(marker_path, "w", encoding="utf-8") as handle:
+            with open(marker_path, "x" if create_only else "w", encoding="utf-8") as handle:
                 json.dump(data, handle, indent=4, ensure_ascii=False)
             setHiddenFile(marker_path)
         except OSError:
@@ -1278,7 +1365,7 @@ class LibraryManager:
     def _rewriteMarkers(self, library):
         for root in library.get("roots", []):
             root_path = root.get("path", "")
-            if root_path and os.path.isdir(root_path):
+            if self.connection(library["id"], root, live=True) == "connected":
                 self._writeMarker(root_path, library, root)
 
     def _removeMarkerIfMatch(self, root_path, library_id, root_id):
@@ -1341,11 +1428,9 @@ class LibraryManager:
                     return {}
                 key = (library.get("id", ""), root.get("id", ""))
                 root_path = displayPath(root.get("path", ""))
-                marker = readLibraryMarker(root_path) if root_path and os.path.isdir(root_path) else None
-                if root.get("marker_warning") and os.path.isdir(root_path):
-                    discovered[key] = root_path
-                elif marker and marker.get("library_id") == key[0] and marker.get("root_id") == key[1]:
-                    discovered[key] = root_path
+                check = checkRoot(root_path, *key)
+                if check.path:
+                    discovered[key] = check
                 else:
                     missing_keys.add(key)
 
@@ -1358,7 +1443,7 @@ class LibraryManager:
             for candidate_path, marker in findMarkerDirectories(base_path, cancel_check=cancel_check):
                 key = (marker.get("library_id", ""), marker.get("root_id", ""))
                 if key in missing_keys:
-                    discovered[key] = displayPath(candidate_path)
+                    discovered[key] = RootCheck(displayPath(candidate_path), "connected")
                     missing_keys.remove(key)
                 if not missing_keys:
                     return discovered
