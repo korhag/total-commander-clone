@@ -7,7 +7,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMenu, QPushButton, QScrollArea, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget, QSplitter, QAbstractItemView, QToolButton, QSizePolicy,
 )
 
 from library_dialogs import FoldingCompleter
@@ -47,7 +47,18 @@ class _FieldFilterRow(QWidget):
         self._name.setStyleSheet("font-weight: bold;")
         self._name.setContextMenuPolicy(Qt.CustomContextMenu)
         self._name.customContextMenuRequested.connect(self._emitMenu)
-        layout.addWidget(self._name)
+        self._name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._name.setTextFormat(Qt.PlainText)
+        self._name.setToolTip(self._field_name)
+        options = QToolButton()
+        options.setText("⋯")
+        options.setToolTip("Manage values, rename or delete this field")
+        options.setAccessibleName("Manage " + self._field_name)
+        options.clicked.connect(lambda: self.menuRequested.emit(self._field_id, options.mapToGlobal(options.rect().bottomLeft())))
+        title = QHBoxLayout()
+        title.addWidget(self._name, 1)
+        title.addWidget(options)
+        layout.addLayout(title)
 
         self._edit = QLineEdit(draft or "")
         self._edit.setObjectName(f"fieldFilterEdit:{self._field_id}")
@@ -58,13 +69,25 @@ class _FieldFilterRow(QWidget):
         self._edit.textEdited.connect(self._onEdited)
         self._edit.returnPressed.connect(self._onCommit)
         self._completer.activated[str].connect(self._onPicked)
-        layout.addWidget(self._edit)
+        picker = QToolButton()
+        picker.setText("▾")
+        picker.setToolTip("Browse existing values")
+        picker.clicked.connect(self._browse)
+        picker.setEnabled(bool(suggestions))
+        line = QHBoxLayout()
+        line.addWidget(self._edit)
+        line.addWidget(picker)
+        layout.addLayout(line)
 
         self._chips = QVBoxLayout()
         self._chips.setContentsMargins(0, 0, 0, 0)
         self._chips.setSpacing(2)
         layout.addLayout(self._chips)
         self._rebuildChips()
+
+    def _browse(self):
+        self._edit.setFocus()
+        self._completer.setPrefix(self._edit.text())
 
     def fieldId(self):
         return self._field_id
@@ -154,7 +177,11 @@ class LibrariesPanel(QWidget):
     renameRootRequested = pyqtSignal(str, str)
     locateRootRequested = pyqtSignal(str, str)
     removeRootRequested = pyqtSignal(str, str)
-    editFieldsRequested = pyqtSignal(str)
+    editFieldsRequested = pyqtSignal(list)
+    selectionRequested = pyqtSignal(list)
+    openTabRequested = pyqtSignal(str)
+    manageRequested = pyqtSignal(str)
+    splitRequested = pyqtSignal()
     createFieldRequested = pyqtSignal()
     renameFieldRequested = pyqtSignal(str)
     deleteFieldRequested = pyqtSignal(str)
@@ -172,13 +199,28 @@ class LibrariesPanel(QWidget):
         self._selected_library_id = ""
         self._other_pane_available = True
 
-        layout = QVBoxLayout(self)
+        self._filter_memory = {}
+        self._updating = False
+        self._sections = {key: QWidget() for key in ("tree", "filters", "results")}
+        self._splitter = QSplitter(Qt.Vertical)
+        self._splitter.setChildrenCollapsible(False)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self._splitter)
+        self.groupSections()
+        layout = QVBoxLayout(self._sections["tree"])
         layout.setContentsMargins(4, 4, 4, 4)
         layout.setSpacing(4)
 
         title = QLabel("Libraries")
         title.setStyleSheet("font-weight: bold; font-size: 12px;")
-        layout.addWidget(title)
+        header = QHBoxLayout()
+        self._title = title
+        header.addWidget(title, 1)
+        split = self._toolButton("Split panels", "Open the Library workspace", self.splitRequested.emit)
+        self._split = split
+        header.addWidget(split)
+        layout.addLayout(header)
 
         first_row = QHBoxLayout()
         first_row.setSpacing(4)
@@ -197,40 +239,40 @@ class LibrariesPanel(QWidget):
         first_row.addStretch()
         layout.addLayout(first_row)
 
-        second_row = QHBoxLayout()
-        second_row.setSpacing(4)
-        self._btn_scan = self._toolButton(
-            "Scan",
-            "Scan\n\nLook for library roots that moved.",
-            self.scanLibrariesRequested.emit,
-        )
-        self._btn_import = self._toolButton(
-            "Import",
-            "Import\n\nLoad a library file and find its roots on this computer.",
-            self.importLibraryRequested.emit,
-        )
-        self._btn_export = self._toolButton(
-            "Export",
-            "Export\n\nSave the active library to a file.",
-            lambda: self.exportLibraryRequested.emit(self._selected_library_id),
-        )
-        second_row.addWidget(self._btn_scan)
-        second_row.addWidget(self._btn_import)
-        second_row.addWidget(self._btn_export)
-        second_row.addStretch()
-        layout.addLayout(second_row)
+        self._btn_scan = self._toolButton("Scan", "Find moved roots and check availability",
+                                           self.scanLibrariesRequested.emit)
+        more = QToolButton()
+        more.setText("More")
+        more.setPopupMode(QToolButton.InstantPopup)
+        self._more = QMenu(more)
+        self._more.addAction("Import library…", self.importLibraryRequested.emit)
+        self._export = self._more.addAction("Export library…", lambda: self.exportLibraryRequested.emit(self._selected_library_id))
+        more.setMenu(self._more)
+        actions = QHBoxLayout()
+        actions.addWidget(self._btn_scan)
+        actions.addWidget(more)
+        actions.addStretch()
+        layout.addLayout(actions)
 
         self._tree = QTreeWidget()
         self._tree.setObjectName("libraryTree")
         self._tree.setHeaderHidden(True)
         self._tree.setContextMenuPolicy(Qt.CustomContextMenu)
         self._tree.customContextMenuRequested.connect(self._onTreeMenu)
-        self._tree.itemClicked.connect(self._onTreeClicked)
-        self._tree.itemDoubleClicked.connect(self._onTreeDoubleClicked)
+        self._tree.currentItemChanged.connect(self._onTreeClicked)
+        self._tree.itemActivated.connect(self._onTreeDoubleClicked)
+        self._tree.setMinimumHeight(45)
         layout.addWidget(self._tree, 1)
 
+        layout = QVBoxLayout(self._sections["filters"])
+        layout.setContentsMargins(4, 4, 4, 4)
         self._fields_label = QLabel("Fields")
-        layout.addWidget(self._fields_label)
+        self._fields_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        line = QHBoxLayout()
+        line.addWidget(self._fields_label, 1)
+        self._new = self._toolButton("+ Field", "Create a field", self.createFieldRequested.emit)
+        line.addWidget(self._new)
+        layout.addLayout(line)
 
         self._field_search = QLineEdit()
         self._field_search.setObjectName("libraryFieldSearch")
@@ -250,14 +292,54 @@ class LibrariesPanel(QWidget):
         scroll.setWidget(self._fields_host)
         layout.addWidget(scroll, 1)
 
+        layout = QVBoxLayout(self._sections["results"])
+        layout.setContentsMargins(4, 4, 4, 4)
         self._results_label = QLabel("Matching folders (0)")
-        layout.addWidget(self._results_label)
+        self._results_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        line = QHBoxLayout()
+        line.addWidget(self._results_label, 1)
+        self._edit_button = self._toolButton("Edit Fields", "Edit selected folders", self._editSelected)
+        line.addWidget(self._edit_button)
+        self._edit_button.setEnabled(False)
+        layout.addLayout(line)
+        self._query = QLineEdit()
+        self._query.setClearButtonEnabled(True)
+        self._query.setPlaceholderText("Search folders or paths")
+        self._query.textChanged.connect(self._rebuildResults)
+        layout.addWidget(self._query)
+        self._summary = QWidget()
+        self._summary_layout = QHBoxLayout(self._summary)
+        self._summary_layout.setContentsMargins(0, 0, 0, 0)
+        self._terms = QListWidget()
+        self._terms.setObjectName("libraryFilterSummary")
+        self._terms.setFlow(QListWidget.LeftToRight)
+        self._terms.setMinimumWidth(0)
+        self._terms.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self._terms.setFixedHeight(self.fontMetrics().height() + 34)
+        self._terms.itemClicked.connect(self._dropTerm)
+        self._terms.itemActivated.connect(self._dropTerm)
+        self._terms.setToolTip("Match any value within each field and all fields together. Select a filter to remove it.")
+        self._summary_layout.addWidget(self._terms)
+        self._summary_layout.addWidget(self._toolButton("Clear all", "Clear folder and field filters", self._clearAll))
+        layout.addWidget(self._summary)
+        self._summary.hide()
+        self._empty = QLabel()
+        self._empty.setWordWrap(True)
+        layout.addWidget(self._empty)
+        self._empty.hide()
 
         self._results_list = QListWidget()
         self._results_list.setObjectName("libraryResults")
+        self._results_list.setSpacing(3)
+        self._results_list.setAlternatingRowColors(True)
+        self._results_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._results_list.setTextElideMode(Qt.ElideMiddle)
         self._results_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self._results_list.customContextMenuRequested.connect(self._onResultMenu)
-        self._results_list.itemDoubleClicked.connect(self._onResultDoubleClicked)
+        self._results_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self._results_list.itemActivated.connect(self._onResultDoubleClicked)
+        self._results_list.itemSelectionChanged.connect(self._selectionChanged)
+        self._results_list.itemClicked.connect(lambda item: self._selectionChanged())
         layout.addWidget(self._results_list, 1)
 
     # --------------------------------------------------------
@@ -265,7 +347,14 @@ class LibrariesPanel(QWidget):
     # Purpose: Show one library's roots, fields, and folders.
     #          Filter text the user already typed is kept.
     # --------------------------------------------------------
+    def groupSections(self):
+        for section in self._sections.values():
+            self._splitter.addWidget(section)
+            section.show()
+        self._splitter.setSizes([220, 240, 300])
+
     def setData(self, libraries, folders, fields, suggestions=None, selected_library_id=""):
+        self._updating = True
         previous_terms = {row.fieldId(): row.committedTerms() for row in self._rows}
         previous_drafts = {row.fieldId(): row.draft() for row in self._rows}
         self._libraries = libraries or []
@@ -278,13 +367,24 @@ class LibrariesPanel(QWidget):
         if not chosen and self._libraries:
             chosen = self._libraries[0].get("id", "")
         changed = chosen != self._selected_library_id
+        if changed:
+            self._filter_memory[self._selected_library_id] = (previous_terms, previous_drafts, self._query.text())
+            previous_terms, previous_drafts, query = self._filter_memory.get(chosen, ({}, {}, ""))
+            self._query.setText(query)
+            self._field_search.clear()
         self._selected_library_id = chosen
+        self._new.setEnabled(bool(chosen))
+        self._export.setEnabled(bool(chosen))
 
         self._rebuildTree()
         self._rebuildFieldRows(previous_terms, previous_drafts)
+        self._updating = False
         self._rebuildResults()
         if changed:
             self.activeLibraryChanged.emit(chosen)
+
+    def valueChoices(self):
+        return self._suggestions
 
     def selectedLibraryId(self):
         return self._selected_library_id
@@ -309,6 +409,10 @@ class LibrariesPanel(QWidget):
     # --------------------------------------------------------
     def _rebuildTree(self):
         self._tree.blockSignals(True)
+        expanded = {self._tree.topLevelItem(i).data(0, ROLE_LIBRARY_ID): self._tree.topLevelItem(i).isExpanded()
+                    for i in range(self._tree.topLevelItemCount())}
+        old = self._tree.currentItem()
+        root_id = old.data(0, ROLE_ROOT_ID) if old else None
         self._tree.clear()
         current = None
         for library in self._libraries:
@@ -320,8 +424,8 @@ class LibrariesPanel(QWidget):
             font = library_item.font(0)
             font.setBold(library_id == self._selected_library_id)
             library_item.setFont(0, font)
-            library_item.setExpanded(True)
             self._tree.addTopLevelItem(library_item)
+            library_item.setExpanded(expanded.get(library_id, True))
             if library_id == self._selected_library_id:
                 current = library_item
 
@@ -331,10 +435,12 @@ class LibrariesPanel(QWidget):
                 root_item.setData(0, ROLE_ITEM_TYPE, "root")
                 root_item.setData(0, ROLE_LIBRARY_ID, library_id)
                 root_item.setData(0, ROLE_ROOT_ID, root.get("id", ""))
-                root_item.setData(0, ROLE_PATH, root.get("path", ""))
+                root_item.setData(0, ROLE_PATH, root.get("path", "") if root.get("is_available") else "")
                 tip = root.get("path") or root.get("last_seen_path") or ""
                 root_item.setToolTip(0, tip)
                 library_item.addChild(root_item)
+                if root_id == root.get("id") and library_id == self._selected_library_id:
+                    current = root_item
 
         if current is not None:
             self._tree.setCurrentItem(current)
@@ -354,7 +460,8 @@ class LibrariesPanel(QWidget):
 
         library_name = self._libraryName(self._selected_library_id)
         if self._selected_library_id:
-            self._fields_label.setText(f"Fields ({library_name})")
+            self._fields_label.setText(f"Fields · {library_name}")
+            self._fields_label.setToolTip(library_name)
         else:
             self._fields_label.setText("Fields")
 
@@ -391,28 +498,98 @@ class LibrariesPanel(QWidget):
     #          field terms currently on screen.
     # --------------------------------------------------------
     def _rebuildResults(self):
+        if self._updating:
+            return
         filters = {}
+        self._terms.clear()
         for row in self._rows:
             terms = row.termsForFilter()
             if terms:
                 filters[row.fieldId()] = terms
-
-        self._results_list.clear()
-        visible = 0
+                for term in terms:
+                    item = QListWidgetItem(f"{row.fieldName()} · {term}  ×")
+                    item.setData(Qt.UserRole, (row, term))
+                    self._terms.addItem(item)
+        query = foldText(self._query.text().strip())
+        self._summary.setVisible(bool(filters or query))
+        view = self._results_list
+        selected = {self._key(i.data(Qt.UserRole)) for i in view.selectedItems()}
+        scroll = view.verticalScrollBar()
+        position = scroll.value()
+        view.blockSignals(True)
+        view.clear()
         for folder in self._folders:
+            if query and not any(query in foldText(folder.get(k)) for k in
+                                 ("display_name", "relative_path", "resolved_path", "root_name")):
+                continue
             if not matchesFolderFilters(folder.get("field_map") or {}, filters):
                 continue
             item = QListWidgetItem(self._resultLabel(folder))
-            item.setData(Qt.UserRole, folder.get("resolved_path", ""))
+            item.setData(Qt.UserRole, folder)
             item.setToolTip(self._resultTip(folder))
-            self._results_list.addItem(item)
-            visible += 1
-        self._results_label.setText(f"Matching folders ({visible})")
+            view.addItem(item)
+            item.setSelected(self._key(folder) in selected)
+        view.blockSignals(False)
+        view.doItemsLayout()
+        scroll.setValue(position)
+        self._edit_button.setEnabled(bool(self._paths()))
+        self._results_label.setText(f"Matches ({view.count()})")
+        self._results_label.setToolTip("Match any value within a field and all fields together.")
+        self._empty.setVisible(not view.count())
+        view.setVisible(bool(view.count()))
+        active = next((lib for lib in self._libraries if lib["id"] == self._selected_library_id), {})
+        if not active:
+            hint = "Create a library or import one from More."
+        elif not active.get("roots"):
+            hint = "Add a root folder to start organizing projects."
+        elif self._folders:
+            hint = "No matches. Clear filters or try another search."
+        else:
+            hint = "Select folders in Files and choose Edit Fields. Scan checks saved locations."
+        self._empty.setText(hint)
+
+    @staticmethod
+    def _key(folder):
+        return (folder.get("library_id"), folder.get("root_id"), folder.get("relative_path"))
+
+    def _dropTerm(self, item):
+        row, term = item.data(Qt.UserRole)
+        if foldText(row.draft().strip()) == foldText(term):
+            row._edit.clear()
+        row._removeTerm(term)
+
+    def _clearAll(self):
+        self._updating = True
+        self._query.clear()
+        self._field_search.clear()
+        for row in self._rows:
+            row.clearFilter()
+        self._updating = False
+        self._rebuildResults()
+
+    def _paths(self):
+        records = [i.data(Qt.UserRole) for i in self._results_list.selectedItems()]
+        paths = [r["resolved_path"] for r in records if r.get("is_available") and r.get("resolved_path")]
+        self._edit_button.setToolTip(f"Edit {len(paths)} folders · {len(records) - len(paths)} offline"
+                                   if records else "Select folders to edit their fields")
+        return paths
+
+    def _editSelected(self):
+        paths = self._paths()
+        if paths:
+            self.editFieldsRequested.emit(paths)
+
+    def _selectionChanged(self):
+        paths = self._paths()
+        self._edit_button.setEnabled(bool(paths))
+        self.selectionRequested.emit(paths)
 
     def _resultLabel(self, folder):
         name = folder.get("display_name") or "Folder"
         root = folder.get("root_name") or ""
         relative = folder.get("relative_path") or ""
+        if relative == name:
+            relative = ""
         if root and relative:
             place = f"{root} / {relative}"
         else:
@@ -420,7 +597,8 @@ class LibrariesPanel(QWidget):
         label = f"{name} — {place}" if place else name
         if not folder.get("is_available"):
             label += " [offline]"
-        return label
+        details = "   ·   ".join(f"{f['name']}  {', '.join(f['values'])}" for f in folder.get("fields", []))
+        return label + ("\n" + details if details else "")
 
     def _resultTip(self, folder):
         lines = []
@@ -443,8 +621,10 @@ class LibrariesPanel(QWidget):
                 return library.get("name", "Library")
         return "Library"
 
-    def _onTreeClicked(self, item, column):
-        del column
+    def _onTreeClicked(self, item, previous):
+        del previous
+        if item is None:
+            return
         item_type = item.data(0, ROLE_ITEM_TYPE)
         library_id = item.data(0, ROLE_LIBRARY_ID) or ""
         if item_type in ("library", "root") and library_id:
@@ -453,8 +633,6 @@ class LibrariesPanel(QWidget):
     def _setActiveLibrary(self, library_id):
         if not library_id or library_id == self._selected_library_id:
             return
-        self._selected_library_id = library_id
-        self._rebuildTree()
         self.activeLibraryChanged.emit(library_id)
 
     def _onTreeDoubleClicked(self, item, column):
@@ -466,8 +644,9 @@ class LibrariesPanel(QWidget):
             self.navigateRequested.emit(path)
 
     def _onResultDoubleClicked(self, item):
-        path = item.data(Qt.UserRole) or ""
-        if path:
+        folder = item.data(Qt.UserRole)
+        path = folder.get("resolved_path")
+        if path and folder.get("is_available"):
             self.navigateRequested.emit(path)
 
     # --------------------------------------------------------
@@ -503,6 +682,7 @@ class LibrariesPanel(QWidget):
 
     def _onFieldMenu(self, field_id, global_pos):
         menu = QMenu(self)
+        menu.addAction("Manage values…", lambda: self.manageRequested.emit(field_id))
         menu.addAction("Rename", lambda: self.renameFieldRequested.emit(field_id))
         menu.addAction("Delete", lambda: self.deleteFieldRequested.emit(field_id))
         menu.addAction("Clear filter", lambda: self._clearFieldFilter(field_id))
@@ -525,11 +705,17 @@ class LibrariesPanel(QWidget):
         item = self._results_list.itemAt(pos)
         if item is None:
             return
-        path = item.data(Qt.UserRole) or ""
+        folder = item.data(Qt.UserRole)
+        path = folder.get("resolved_path")
         menu = QMenu(self)
-        menu.addAction("Open here", lambda: self.navigateRequested.emit(path))
-        other = menu.addAction("Open in other pane", lambda: self.navigateOtherRequested.emit(path))
-        other.setEnabled(self._other_pane_available)
-        menu.addAction("Edit Fields...", lambda: self.editFieldsRequested.emit(path))
+        if path and folder.get("is_available"):
+            menu.addAction("Open here", lambda: self.navigateRequested.emit(path))
+            menu.addAction("Open in new tab", lambda: self.openTabRequested.emit(path))
+            other = menu.addAction("Open in other pane", lambda: self.navigateOtherRequested.emit(path))
+            other.setEnabled(self._other_pane_available)
+            menu.addAction("Edit Fields…", self._editSelected)
+        else:
+            menu.addAction("Locate root…", lambda: self.locateRootRequested.emit(folder["library_id"], folder["root_id"]))
+            menu.addAction("Scan again", self.scanLibrariesRequested.emit)
         menu.exec_(self._results_list.viewport().mapToGlobal(pos))
         menu.deleteLater()

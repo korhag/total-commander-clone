@@ -626,6 +626,15 @@ class SettingsManager:
     def saveSettings(self):
         return self._persist(write_settings=True, write_state=False)
 
+    def commitLibraryState(self, libraries, folder_tags):
+        """Publish staged metadata only after the state file was replaced."""
+        state = dict(self._state, libraries=libraries, folder_tags=folder_tags)
+        if not self._writeJson(self._state_path, state):
+            return False
+        self._state = state
+        self._backupConfigLocal()
+        return True
+
     def saveState(self):
         return self._persist(write_settings=False, write_state=True)
 

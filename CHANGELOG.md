@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-15
+
+### Added
+
+- **Workspaces**: Arrange file panes, Bookmarks, Library panels and transfer controls side by side, as tabs or in floating windows. Switch between Classic, Library and a saved Custom layout.
+- **Reusable field values**: Pick existing values before typing, see folder counts and check similar spellings before creating a value. Library exports include unused values until you remove them.
+- **Dockable field editor**: Tag individual projects or several folders together, see mixed values and keep unfinished edits when switching fields.
+
+### Changed
+
+- **Library search**: Search folder names and paths, see active filters and field values in results, and open matching folders in new tabs.
+
+### Fixed
+
+- **Library targeting**: Resolve fields before the sidebar opens, keep file shortcuts out of Library controls and prevent offline results from targeting a different folder.
+- **Folder metadata**: Preserve Windows folder capitalization, protect existing root markers and save batch edits together so failed writes can be retried.
+
 ## [0.26.1] - 2026-12-13
 
 ### Fixed

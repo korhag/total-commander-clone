@@ -1755,6 +1755,32 @@ def getThemeStylesheet(palette, font_size_pt=10, metrics=None):
         border-radius: {m['radius_lg']}px;
         outline: none;
     }}
+    QListWidget#libraryResults {{
+        alternate-background-color: {c['mantle']};
+    }}
+    QListWidget#libraryResults::item {{
+        padding: {m['tree_item_pad_v'] + 3}px {m['tree_item_pad_h'] + 3}px;
+        border-radius: {m['radius']}px;
+    }}
+    QListWidget#libraryFilterSummary::item {{
+        background-color: {c['surface0']};
+        border-radius: {m['radius']}px;
+        margin: 2px;
+        padding: 3px 6px;
+    }}
+    QListWidget#libraryFilterSummary::item:hover {{
+        background-color: {c['hover']};
+    }}
+    QPushButton#removeFieldValue {{
+        padding: 2px;
+    }}
+    QDockWidget::title {{
+        background-color: {c['mantle']};
+        padding: 4px 6px;
+    }}
+    QMainWindow::separator:hover {{
+        background-color: {c['active_border']};
+    }}
     QListWidget::item {{
         padding: {m['tree_item_pad_v']}px {m['tree_item_pad_h']}px;
     }}

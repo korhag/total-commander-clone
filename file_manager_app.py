@@ -5,6 +5,7 @@ right-click context menus, keyboard shortcuts, and bookmarks.
 """
 
 import copy
+from functools import partial
 import os
 import subprocess
 import platform
@@ -38,8 +39,10 @@ from batch_rename_dialog import BatchRenameDialog
 from bookmarks_panel import BookmarksPanel
 from dialog_utils import askText
 from libraries_panel import LibrariesPanel
-from library_dialogs import FolderFieldsDialog, LibraryRootDialog
-from library_manager import LibraryManager, joinRoot, mergeFieldEdits, sharedFieldValues
+from workspace import Workspace
+from library_dialogs import LibraryRootDialog
+from field_editor import FieldEditorMixin
+from library_manager import LibraryManager, joinRoot
 from settings_manager import SettingsManager
 from windows_shell_clipboard import setFileClipboard, getClipboardDropEffect
 from app_version import APP_VERSION, APP_NAME, getWindowTitle
@@ -307,7 +310,7 @@ class ElidedStatusLabel(QLabel):
         self._updateElision()
 
 
-class FileManagerApp(QMainWindow):
+class FileManagerApp(QMainWindow, FieldEditorMixin):
 
     # --------------------------------------------------------
     # Method: __init__
@@ -323,8 +326,13 @@ class FileManagerApp(QMainWindow):
         self._library_worker = None
         self._library_discovery_started = False
         self._library_folder_availability = {}
+        self._library_counts = {}
         self._retired_library_threads = set()
         self._reloading_libraries = False
+        self._editor = None
+        self._edit_targets = []
+        self._follow = QTimer(self, singleShot=True, interval=160)
+        self._follow.timeout.connect(self._followSelection)
         self._active_panel = None
         self._clipboard_paths = []
         self._clipboard_mode = None
@@ -612,6 +620,7 @@ class FileManagerApp(QMainWindow):
         self._action_show_sidebar.setShortcutContext(Qt.WindowShortcut)
         self._action_show_sidebar.triggered.connect(self._onToggleSidebar)
         view_menu.addAction(self._action_show_sidebar)
+        self._workspace_menu = view_menu.addMenu("Workspace")
         view_menu.addSeparator()
 
         self._action_refresh = QAction("Refresh both panes", self)
@@ -803,7 +812,8 @@ class FileManagerApp(QMainWindow):
     # --------------------------------------------------------
     def _initToolBar(self):
         self._toolbar = QToolBar("Main Toolbar", self)
-        self._toolbar.setMovable(False)
+        self._toolbar.setObjectName("main-toolbar")
+        self._toolbar.setMovable(True)
         self.addToolBar(self._toolbar)
         toolbar = self._toolbar
         self._toolbar_more = QToolButton(toolbar)
@@ -1107,6 +1117,8 @@ class FileManagerApp(QMainWindow):
         collapsed = bool(collapsed)
         if not hasattr(self, "_sidebar_host"):
             return
+        if getattr(self, "_workspace", None) and self._workspace.split:
+            return
         if self._sidebar_collapse_guard:
             return
         if collapsed == self._sidebar_collapsed and self._sidebar_collapse_ready:
@@ -1203,6 +1215,12 @@ class FileManagerApp(QMainWindow):
     #          open until the window is wide again.
     # --------------------------------------------------------
     def _onToggleSidebar(self, checked):
+        if self._workspace.split:
+            for key in ("tree", "filters", "results", "bookmarks"):
+                self._workspace.docks[key].setVisible(checked)
+            if checked:
+                self._workspace.reveal("tree")
+            return
         self._sidebar_user_hidden = not bool(checked)
         if checked and self._windowIsNarrowForSidebar():
             self._sidebar_opened_while_narrow = True
@@ -1231,11 +1249,13 @@ class FileManagerApp(QMainWindow):
         previous = self._settings.getSidebarState()
         if not self._library_discovery_started and not library_id:
             library_id = previous.get("active_library_id", "")
-        current = "libraries" if self._sidebar_tabs.currentIndex() == 1 else "bookmarks"
+        current = "libraries" if self._sidebar_tabs.currentWidget() is self._libraries_panel else "bookmarks"
         self._settings.setSidebarState({
             "current_tab": current,
             "hidden": bool(getattr(self, "_sidebar_user_hidden", False)),
             "active_library_id": library_id,
+            "workspace": self._workspace.snapshot(),
+            "custom": self._workspace.custom,
         })
         self._settings.setState("bookmarks_panel_width", self._sidebar_expanded_width)
         if write:
@@ -1305,9 +1325,6 @@ class FileManagerApp(QMainWindow):
         main_layout.setContentsMargins(4, 4, 4, 0)
         main_layout.setSpacing(0)
 
-        panels_layout = QHBoxLayout()
-        panels_layout.setSpacing(0)
-
         self._left_panel = FilePanel("left", self, settings_manager=self._settings)
         self._right_panel = FilePanel("right", self, settings_manager=self._settings)
 
@@ -1352,13 +1369,6 @@ class FileManagerApp(QMainWindow):
             "left": self._panelSideHost(self._left_tabs, self._left_stack, "left"),
             "right": self._panelSideHost(self._right_tabs, self._right_stack, "right"),
         }
-        panels_layout.addWidget(self._pane_hosts["left"], 1)
-        panels_layout.addWidget(self._center_buttons)
-        panels_layout.addWidget(self._pane_hosts["right"], 1)
-
-        file_panes_widget = QWidget()
-        file_panes_widget.setLayout(panels_layout)
-
         self._bookmarks_panel = BookmarksPanel(self._settings, self)
         self._bookmarks_panel.setCurrentPathProvider(self._getActivePanelPath)
         self._bookmarks_panel.bookmarkActivated.connect(self._onBookmarkPanelActivated)
@@ -1433,7 +1443,8 @@ class FileManagerApp(QMainWindow):
 
         self._main_splitter = QSplitter(Qt.Horizontal)
         self._main_splitter.addWidget(self._sidebar_host)
-        self._main_splitter.addWidget(file_panes_widget)
+        self._workspace = Workspace(self)
+        self._main_splitter.addWidget(self._workspace)
 
         # Keep the rail and at least one usable file pane.
         self._main_splitter.setCollapsible(0, False)
@@ -1514,6 +1525,15 @@ class FileManagerApp(QMainWindow):
 
         self._applyPaneLayout(self._pane_layout, restore=False)
         self._restoreSidebarState()
+        self._workspace.load(self._settings.getSidebarState())
+        self._libraries_panel.selectionRequested.connect(self._scheduleFollow)
+        self._libraries_panel.openTabRequested.connect(self._openLibraryTab)
+        self._libraries_panel.manageRequested.connect(self._manageValues)
+        for panel in (self._left_panel, self._right_panel):
+            panel.selectionChanged.connect(partial(self._fileSelection, panel))
+            for view in (panel.tableView(), panel._grid):
+                view.clicked.connect(lambda index, source=panel: self._fileSelection(source))
+            panel.pathChanged.connect(lambda path, source=panel: self._fileSelection(source))
 
     # --------------------------------------------------------
     # Method: _panelSideHost
@@ -1644,7 +1664,7 @@ class FileManagerApp(QMainWindow):
             return
         self._applyPaneLayout(layout)
         self._settings.setPaneLayout(layout)
-        self._warnIfSaveFailed(self._settings.saveState())
+        self._saveSidebarState(write=True)
 
     def _applyPaneLayout(self, layout, *, restore=True):
         previous_layout = self._pane_layout
@@ -1658,12 +1678,14 @@ class FileManagerApp(QMainWindow):
             panel, tabs, _, _ = self._paneWidgets(side)
             if not shown and self._viewer_window is not None:
                 self._viewer_window.closeForPanel(panel)
+            self._workspace.docks[side].setVisible(shown)
             host.setVisible(shown)
             panel.setPaneHidden(not shown, resume_refresh=side not in self._panes_to_restore)
             self._pane_restore_buttons[side].setVisible(not both)
             tabs.paneVisibilityAction.setText("Hide this pane" if both else "Show both panes")
             if restore and shown and previous_layout not in ("both", side):
                 self._restorePane(side)
+        self._workspace.docks["tools"].setVisible(both)
         self._center_buttons.setVisible(both)
         self.setMinimumWidth(MIN_WINDOW_WIDTH if both else MIN_SINGLE_PANE_WIDTH)
         if self._active_panel is None or not self._paneIsShown(self._active_panel.panelSide()):
@@ -1673,18 +1695,27 @@ class FileManagerApp(QMainWindow):
         self._syncPaneActions()
         self._updateActionAvailability()
 
+    def _bothExposed(self):
+        return self._pane_layout == "both" and (
+            not self.isVisible() or all(self._workspace.exposed(s) for s in ("left", "right")))
+
     def _syncPaneActions(self):
-        both = self._pane_layout == "both"
+        both = self._bothExposed()
         for side, action in self._pane_actions.items():
             shown = self._paneIsShown(side)
             with QSignalBlocker(action):
                 action.setChecked(shown)
-            action.setEnabled(both or not shown)
+            action.setEnabled(self._pane_layout == "both" or not shown)
         for action in (self._action_quick_view, self._action_swap_panes, self._action_mirror):
             action.setEnabled(both)
         for action in getattr(self, "_two_pane_shortcuts", ()):
             action.setEnabled(both)
         self._libraries_panel.setOtherPaneAvailable(both)
+        self._center_buttons.setEnabled(both)
+        if self._workspace.split:
+            with QSignalBlocker(self._action_show_sidebar):
+                self._action_show_sidebar.setChecked(any(not self._workspace.docks[k].isHidden()
+                    for k in ("tree", "filters", "results", "bookmarks")))
         if hasattr(self, "_bottom_button_specs"):
             self._bottom_button_specs[4][0].setToolTip(self._transferCommandName("Copy or extract") + " (F6)")
             self._bottom_button_specs[5][0].setToolTip(self._transferCommandName("Move") + " (F7)")
@@ -1838,14 +1869,19 @@ class FileManagerApp(QMainWindow):
     #          on which panel is currently active.
     # --------------------------------------------------------
     def _updateDirectionButtons(self):
-        if self._active_panel == self._left_panel:
-            arrow = "\u2192"
-            flow = "Left \u2192 Right"
-            other = "right"
-        else:
-            arrow = "\u2190"
-            flow = "Right \u2192 Left"
-            other = "left"
+        to_right = self._active_panel == self._left_panel
+        other = "right" if to_right else "left"
+        arrow = "→" if to_right else "←"
+        flow = "Left → Right" if to_right else "Right → Left"
+        if hasattr(self, "_workspace") and self._bothExposed() and self._active_panel:
+            target = self._workspace.docks[other]
+            source = self._workspace.docks[self._active_panel.panelSide()]
+            delta = target.mapToGlobal(target.rect().center()) - source.mapToGlobal(source.rect().center())
+            if abs(delta.y()) > abs(delta.x()):
+                arrow = "↓" if delta.y() > 0 else "↑"
+            else:
+                arrow = "→" if delta.x() > 0 else "←"
+            flow = self._paneWidgets(other)[0].currentPath() or flow
         verb = "Extract" if self._active_panel and self._active_panel.isInArchive() else "Copy"
         self._setCenterIcon(self._btn_copy_dir, "copy", arrow)
         self._setCenterIcon(self._btn_move_dir, "move", arrow)
@@ -1893,7 +1929,7 @@ class FileManagerApp(QMainWindow):
     def _setCenterIcon(self, button, action_id, fallback):
         from action_icons import iconForAction
 
-        point_left = self._active_panel is self._right_panel
+        point_left = fallback == "←"
         directional = action_id in ("copy", "move", "special")
         icon = iconForAction(action_id, mirrored=directional and point_left)
         if icon.isNull():
@@ -2197,9 +2233,14 @@ class FileManagerApp(QMainWindow):
             for sequence in sequences:
                 action = QAction(self)
                 action.setShortcut(sequence)
-                action.setShortcutContext(Qt.WindowShortcut)
                 action.triggered.connect(self._onEnterPressed if ident == "open" else callback)
-                self.addAction(action)
+                if scope == "Application":
+                    action.setShortcutContext(Qt.WindowShortcut)
+                    self.addAction(action)
+                else:
+                    action.setShortcutContext(Qt.WidgetWithChildrenShortcut)
+                    for host in self._pane_hosts.values():
+                        host.addAction(action)
                 if ident in ("switch", "swap", "mirror", "quick"):
                     self._two_pane_shortcuts.append(action)
 
@@ -2208,12 +2249,12 @@ class FileManagerApp(QMainWindow):
         return self._transferCommandName(verb)
 
     def _transferCommandName(self, verb):
-        return f"{verb} to other pane" if self._pane_layout == "both" else f"{verb} to folder…"
+        return f"{verb} to other pane" if self._bothExposed() else f"{verb} to folder…"
 
     def _commandUnavailable(self, command):
         ident = command["id"]
         panel = self._active_panel
-        if self._pane_layout != "both":
+        if not self._bothExposed():
             if ident in ("switch", "swap", "mirror", "quick", "compare"):
                 return "Show both file panes to use this command"
             if ident == self._pane_layout + "pane":
@@ -2349,7 +2390,8 @@ class FileManagerApp(QMainWindow):
         if panel is None:
             return dict.fromkeys(("copy", "move", "rename", "delete", "edit", "view", "new", "paths", "compare"), False)
         stack = self._left_stack if panel is self._left_panel else self._right_stack
-        ready = stack.currentWidget() is panel and not panel.isRenaming()
+        ready = (stack.currentWidget() is panel and not panel.isRenaming()
+                 and self._workspace.exposed(panel.panelSide()))
         entries = panel.selectedEntries()
         archive = panel.isInArchive()
         other = self._getInactivePanel()
@@ -2378,7 +2420,7 @@ class FileManagerApp(QMainWindow):
             action.setEnabled(state[key])
 
     def _getInactivePanel(self):
-        if self._pane_layout != "both":
+        if not self._bothExposed():
             return None
         if self._active_panel == self._left_panel:
             return self._right_panel
@@ -2393,6 +2435,8 @@ class FileManagerApp(QMainWindow):
     def _activePanelReady(self):
         if not self._active_panel or not self._paneIsShown(self._active_panel.panelSide()):
             return False
+        if self.isVisible() and not self._workspace.exposed(self._active_panel.panelSide()):
+            return False
         stack = self._left_stack if self._active_panel == self._left_panel else self._right_stack
         if stack.currentWidget() is not self._active_panel:
             self._showStatus("Switch back to the file panel to work with files.")
@@ -2403,7 +2447,7 @@ class FileManagerApp(QMainWindow):
     # Swap pane paths: left <-> right
     # --------------------------------------------------------
     def _onSwapPanels(self):
-        if self._pane_layout != "both":
+        if not self._bothExposed():
             return
         left_path = self._left_panel.currentPath()
         right_path = self._right_panel.currentPath()
@@ -2723,7 +2767,7 @@ class FileManagerApp(QMainWindow):
     def _onCompareWithOtherPanel(self, panel=None):
         from compare_paths_dialog import ComparePathsDialog
 
-        if self._pane_layout != "both":
+        if not self._bothExposed():
             return
         active = panel or self._active_panel
         if not active:
@@ -3233,6 +3277,8 @@ class FileManagerApp(QMainWindow):
         self._right_panel.setShowHidden(checked)
 
     def _onOpenSettings(self):
+        if not self._finishEditing():
+            return
         dialog = SettingsDialog(
             self._settings,
             self,
@@ -3373,6 +3419,8 @@ class FileManagerApp(QMainWindow):
         self._bookmarks_panel.loadStructure()
         self._rebuildBookmarksMenu()
         self._resetLibraryDiscovery()
+        self._library_manager.initializeValues()
+        self._workspace.load(self._settings.getSidebarState())
         self._restoreSidebarState()
         self._maybeScanLibraries()
         if not self._library_discovery_started:
@@ -3556,10 +3604,7 @@ class FileManagerApp(QMainWindow):
                     selected_library_id, folder_availability=self._library_folder_availability,
                 )
                 fields = self._library_manager.getFields(selected_library_id)
-                suggestions = {
-                    field["id"]: self._library_manager.getFieldValues(selected_library_id, field["id"])
-                    for field in fields
-                }
+                suggestions, self._library_counts = self._library_manager.valueIndex(selected_library_id)
             self._libraries_panel.setData(
                 libraries, folders, fields, suggestions, selected_library_id
             )
@@ -3567,16 +3612,22 @@ class FileManagerApp(QMainWindow):
             self._reloading_libraries = False
 
     def _onActiveLibraryChanged(self, library_id):
-        self._saveSidebarState(write=True)
+        if self._reloading_libraries:
+            self._saveSidebarState(write=True)
+            return
+        if not self._finishEditing():
+            self._reloadLibrariesPanel()
+            return
         self._reloadLibrariesPanel(library_id)
 
     def _maybeScanLibraries(self):
         if (
             not self._closing
             and not self._library_discovery_started
-            and self._sidebar_tabs.isVisible()
-            and not self._sidebar_collapsed
-            and self._sidebar_tabs.currentIndex() == 1
+            and ((self._workspace.split and any(self._workspace.exposed(key)
+                     for key in ("tree", "filters", "results")))
+                 or (not self._workspace.split and self._sidebar_tabs.isVisible()
+                     and not self._sidebar_collapsed and self._sidebar_tabs.currentIndex() == 1))
         ):
             self._onScanLibraries()
 
@@ -3615,7 +3666,10 @@ class FileManagerApp(QMainWindow):
         self._library_manager.applyLibraryDiscovery(thread.snapshot, thread.result)
         self._library_folder_availability = thread.folder_availability
         self._reloadLibrariesPanel()
-        self._showStatus("Library roots scanned.")
+        offline = sum(not r.get("is_available") for lib in self._library_manager.getLibraries()
+                      for r in lib.get("roots", []))
+        self._showStatus(f"Scan finished. {offline} offline roots. Use Locate root to reconnect."
+                         if offline else "Library roots scanned.")
 
     def _resetLibraryDiscovery(self):
         thread, self._library_worker = self._library_worker, None
@@ -3630,6 +3684,8 @@ class FileManagerApp(QMainWindow):
             return
         if self._active_panel is None:
             return
+        self._workspace.reveal(self._active_panel.panelSide())
+        self._showFilePanel(self._active_panel.panelSide())
         self._active_panel.navigateTo(path)
         self._showStatus(f"Opened library folder: {path}")
 
@@ -3640,6 +3696,7 @@ class FileManagerApp(QMainWindow):
         if not path or not os.path.isdir(path):
             self._showStatus("Selected library folder is offline or missing.")
             return
+        self._showFilePanel(other.panelSide())
         other.navigateTo(path)
         self._showStatus(f"Opened library folder: {path}")
 
@@ -3675,6 +3732,8 @@ class FileManagerApp(QMainWindow):
         return self._library_manager.getLibraries()
 
     def _onAddLibrary(self):
+        if not self._finishEditing():
+            return
         name = askText(self, "New Library", "Library name:", "")
         if not name:
             return
@@ -3687,6 +3746,8 @@ class FileManagerApp(QMainWindow):
         self._showStatus(f"Created library: {library.get('name', '')}")
 
     def _onAddRoot(self, folder_path=""):
+        if not self._finishEditing():
+            return
         if not isinstance(folder_path, str):
             folder_path = ""
         libraries = self._requireLibrary()
@@ -3716,6 +3777,8 @@ class FileManagerApp(QMainWindow):
             QMessageBox.warning(self, "Library", "Could not add that root.")
             return
         self._reloadLibrariesPanel(result["library"]["id"])
+        if result["root"].get("marker_warning"):
+            QMessageBox.warning(self, "Library", "Root saved by path only. The marker belongs to another library or cannot be written. Automatic relocation is unavailable.")
         self._showStatus(
             f"Added root to {result['library'].get('name', 'Library')}: {result['root'].get('path', '')}"
         )
@@ -3734,6 +3797,8 @@ class FileManagerApp(QMainWindow):
         self._showStatus("Library renamed.")
 
     def _onDeleteLibrary(self, library_id):
+        if not self._finishEditing():
+            return
         library = self._libraryById(library_id)
         if library is None:
             return
@@ -3747,7 +3812,9 @@ class FileManagerApp(QMainWindow):
         )
         if answer != QMessageBox.Yes:
             return
-        self._library_manager.deleteLibrary(library_id)
+        if not self._library_manager.deleteLibrary(library_id):
+            QMessageBox.warning(self, "Library", "Could not save this change. Your records have been kept.")
+            return
         self._reloadLibrariesPanel()
         self._saveSidebarState(write=True)
         self._showStatus("Library deleted.")
@@ -3766,6 +3833,8 @@ class FileManagerApp(QMainWindow):
         self._reloadLibrariesPanel(library_id)
 
     def _onLocateRoot(self, library_id, root_id):
+        if not self._finishEditing():
+            return
         library = self._libraryById(library_id) or {}
         root = next((item for item in library.get("roots", []) if item.get("id") == root_id), None)
         start = ""
@@ -3779,30 +3848,37 @@ class FileManagerApp(QMainWindow):
             QMessageBox.warning(
                 self,
                 "Locate root",
-                "Choose a folder that is not already a root of this library.",
+                "Choose a writable folder without a conflicting library marker.",
             )
             return
         self._reloadLibrariesPanel(library_id)
         self._showStatus(f"Root location updated: {located.get('path', '')}")
 
     def _onRemoveRoot(self, library_id, root_id):
+        if not self._finishEditing():
+            return
         library = self._libraryById(library_id) or {}
         root = next((item for item in library.get("roots", []) if item.get("id") == root_id), None)
         name = root.get("name", "Root") if root else "Root"
         answer = QMessageBox.question(
             self,
             "Remove root",
-            f'Remove root "{name}" from this library?\n\nThe folder stays on disk.',
+            f'Remove root "{name}" from this library?\n\n'
+            f'{self._recordCount(library_id, root_id=root_id)} folder records will be removed. Folders stay on disk.',
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
             return
-        self._library_manager.removeRoot(library_id, root_id)
+        if not self._library_manager.removeRoot(library_id, root_id):
+            QMessageBox.warning(self, "Library", "Could not save this change. Your records have been kept.")
+            return
         self._reloadLibrariesPanel(library_id)
         self._showStatus("Root removed from the library.")
 
     def _onCreateField(self):
+        if not self._finishEditing():
+            return
         library_id = self._libraries_panel.selectedLibraryId()
         if not library_id:
             QMessageBox.information(self, "Field", "Select a library first.")
@@ -3818,6 +3894,8 @@ class FileManagerApp(QMainWindow):
         self._showStatus(f"Field added: {field.get('name', '')}")
 
     def _onRenameField(self, field_id):
+        if not self._finishEditing():
+            return
         library_id = self._libraries_panel.selectedLibraryId()
         field = next(
             (item for item in self._library_manager.getFields(library_id) if item.get("id") == field_id),
@@ -3835,6 +3913,8 @@ class FileManagerApp(QMainWindow):
         self._reloadLibrariesPanel(library_id)
 
     def _onDeleteField(self, field_id):
+        if not self._finishEditing():
+            return
         library_id = self._libraries_panel.selectedLibraryId()
         field = next(
             (item for item in self._library_manager.getFields(library_id) if item.get("id") == field_id),
@@ -3846,120 +3926,17 @@ class FileManagerApp(QMainWindow):
             self,
             "Delete field",
             f'Delete field "{field.get("name", "")}"?\n\n'
-            "It is removed from every folder in this library.",
+            f"Values will be removed from {self._recordCount(library_id, field_id=field_id)} folders.",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
             return
-        self._library_manager.deleteField(library_id, field_id)
+        if not self._library_manager.deleteField(library_id, field_id):
+            QMessageBox.warning(self, "Library", "Could not save this change. Your records have been kept.")
+            return
         self._reloadLibrariesPanel(library_id)
         self._showStatus("Field deleted.")
-
-    def _onEditCurrentFolderFields(self):
-        self._onEditFolderFields(self._activeFolderCandidate())
-
-    # --------------------------------------------------------
-    # Method: _folderPathsFrom
-    # Purpose: One path, a list of paths, or the active folder.
-    # --------------------------------------------------------
-    def _folderPathsFrom(self, folder_paths):
-        if isinstance(folder_paths, str):
-            raw = [folder_paths] if folder_paths else []
-        elif folder_paths:
-            raw = [path for path in folder_paths if isinstance(path, str) and path]
-        else:
-            raw = []
-        if not raw:
-            candidate = self._activeFolderCandidate()
-            raw = [candidate] if candidate else []
-        return [path for path in raw if os.path.isdir(path)]
-
-    def _onEditFolderFields(self, folder_paths=""):
-        paths = self._folderPathsFrom(folder_paths)
-        if not paths:
-            QMessageBox.information(
-                self, "Fields", "Select a folder or open one in the active panel first."
-            )
-            return
-        libraries = self._requireLibrary()
-        if not libraries:
-            return
-        library_id = self._libraries_panel.selectedLibraryId()
-        if len(paths) == 1 and self._library_manager.resolveFolderContext(paths[0], library_id) is None:
-            answer = QMessageBox.question(
-                self,
-                "Library root",
-                "This folder is not inside a root of the active library.\n\nAdd it as a root now?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.Yes,
-            )
-            if answer != QMessageBox.Yes:
-                return
-            added = self._library_manager.addRoot(library_id, paths[0])
-            if added is None:
-                QMessageBox.warning(self, "Library", "Could not add that root.")
-                return
-            library_id = added["library"]["id"]
-            self._reloadLibrariesPanel(library_id)
-
-        ready = []
-        skipped = 0
-        for path in paths:
-            if self._library_manager.resolveFolderContext(path, library_id) is None:
-                skipped += 1
-                continue
-            ready.append(path)
-        if not ready:
-            if skipped:
-                self._showStatus(
-                    f"No folders updated. {skipped} skipped (not in this library)."
-                )
-            return
-
-        field_maps = []
-        for path in ready:
-            record = self._library_manager.getFolderRecordForPath(path, library_id) or {}
-            field_maps.append({
-                field_id: list(values)
-                for field_id, values in (record.get("fields") or {}).items()
-            })
-        before = sharedFieldValues(field_maps)
-        fields = self._library_manager.getFields(library_id)
-        suggestions = {
-            field["id"]: self._library_manager.getFieldValues(library_id, field["id"])
-            for field in fields
-        }
-        dialog = FolderFieldsDialog(ready, fields, before, suggestions, parent=self)
-        if dialog.exec_() != QDialog.Accepted:
-            return
-        self._applyFolderFieldEdits(ready, library_id, before, dialog.values())
-        self._reloadLibrariesPanel(library_id)
-        if skipped:
-            self._showStatus(
-                f"Fields updated for {len(ready)} folders, "
-                f"{skipped} skipped (not in this library)."
-            )
-        elif len(ready) == 1:
-            self._showStatus(f"Fields updated for: {ready[0]}")
-        else:
-            self._showStatus(f"Fields updated for {len(ready)} folders.")
-
-    def _applyFolderFieldEdits(self, folder_paths, library_id, before, values):
-        id_map = {}
-        for created in values.get("created", []):
-            field = self._library_manager.createField(library_id, created.get("name", ""))
-            if field:
-                id_map[created.get("temp_id", "")] = field["id"]
-        after = {}
-        for field_id, field_values in (values.get("fields") or {}).items():
-            real_id = id_map.get(field_id, field_id)
-            after.setdefault(real_id, [])
-            after[real_id].extend(field_values)
-        for path in folder_paths:
-            record = self._library_manager.getFolderRecordForPath(path, library_id) or {}
-            merged = mergeFieldEdits(record.get("fields") or {}, before, after)
-            self._library_manager.setFolderFields(path, library_id, merged)
 
     def _onExportLibrary(self, library_id=""):
         if not library_id:
@@ -3985,6 +3962,8 @@ class FileManagerApp(QMainWindow):
         self._showStatus(f"Exported library to {path}")
 
     def _onImportLibrary(self):
+        if not self._finishEditing():
+            return
         path, _selected_filter = QFileDialog.getOpenFileName(
             self,
             "Import library",
@@ -5126,7 +5105,7 @@ class FileManagerApp(QMainWindow):
     # Window Close: Save State
     # --------------------------------------------------------
     def closeEvent(self, event):
-        if not self._stopTransfersForClose():
+        if not self._finishEditing() or not self._stopTransfersForClose():
             event.ignore()
             return
         self._closing = True

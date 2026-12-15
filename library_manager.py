@@ -44,6 +44,14 @@ def foldText(text):
 # Function: normalizePath
 # Purpose: One comparable form of a filesystem path.
 # ------------------------------------------------------------
+def displayPath(path):
+    return os.path.normpath(os.path.abspath(path)) if path else ""
+
+
+def valueKey(value):
+    return foldText(" ".join(str(value).split()))
+
+
 def normalizePath(path):
     if not path:
         return ""
@@ -85,7 +93,8 @@ def storeRelativePath(relative_path):
 # Purpose: Stable key for one folder inside one library root.
 # ------------------------------------------------------------
 def buildFolderKey(library_id, root_id, relative_path):
-    return f"{library_id}:{root_id}:{storeRelativePath(relative_path)}"
+    relative = storeRelativePath(os.path.normcase(storeRelativePath(relative_path)))
+    return f"{library_id}:{root_id}:{relative}"
 
 
 # ------------------------------------------------------------
@@ -98,8 +107,8 @@ def joinRoot(root_path, relative_path):
     if not root_path:
         return ""
     if not rel:
-        return normalizePath(root_path)
-    return normalizePath(os.path.join(root_path, *rel.split("/")))
+        return displayPath(root_path)
+    return displayPath(os.path.join(root_path, *rel.split("/")))
 
 
 # ------------------------------------------------------------
@@ -336,6 +345,70 @@ class LibraryManager:
     def __init__(self, settings_manager):
         self._settings = settings_manager
         self._migrateLegacyTags()
+        self.initializeValues()
+
+    def initializeValues(self):
+        """Seed older profiles before deleting or changing any assignments."""
+        by_library = {}
+        for record in self.getFolderTags().values():
+            if isinstance(record, dict):
+                by_library.setdefault(record.get("library_id"), []).append(record)
+        for library in self.getLibraries():
+            if isinstance(library, dict) and library.get("id"):
+                self._seedValues(library, by_library.get(library["id"], []))
+
+    @staticmethod
+    def _seedValues(library, records):
+        choices = {f["id"]: {} for f in library.setdefault("fields", [])}
+        for field in library["fields"]:
+            for value in field.get("values") or []:
+                if isinstance(value, str) and value.strip():
+                    choices[field["id"]].setdefault(valueKey(value), value.strip())
+        for record in records:
+            for fid, values in (record.get("fields") or {}).items():
+                if fid in choices:
+                    for value in values:
+                        choices[fid].setdefault(valueKey(value), value)
+        for field in library["fields"]:
+            field["values"] = list(choices[field["id"]].values())
+
+    def _commit(self, libraries, tags):
+        if hasattr(self._settings, "commitLibraryState"):
+            return self._settings.commitLibraryState(libraries, tags)
+        self._settings.setLibraries(libraries)
+        self._settings.setFolderTags(tags)
+        return self._settings.saveState() is not False
+
+    def valueIndex(self, library_id):
+        """Ordered value lists and distinct folder counts, including offline roots."""
+        library = self._findLibrary(library_id) or {}
+        counts = {f["id"]: {} for f in library.get("fields", [])}
+        for record in self.getFolderTags().values():
+            if not isinstance(record, dict) or record.get("library_id") != library_id:
+                continue
+            for fid, values in record.get("fields", {}).items():
+                if fid in counts:
+                    for key in {valueKey(v) for v in values}:
+                        counts[fid][key] = counts[fid].get(key, 0) + 1
+        result = {}
+        for field in library.get("fields", []):
+            usage = counts[field["id"]]
+            result[field["id"]] = sorted(field.get("values", []),
+                key=lambda v: (-usage.get(valueKey(v), 0), foldText(v)))
+        return result, counts
+
+    def removeUnusedValue(self, library_id, field_id, value):
+        _, counts = self.valueIndex(library_id)
+        if counts.get(field_id, {}).get(valueKey(value)):
+            return False
+        libraries = copy.deepcopy(self.getLibraries())
+        for library in libraries:
+            if library["id"] == library_id:
+                for field in library["fields"]:
+                    if field["id"] == field_id and value in field.get("values", []):
+                        field["values"].remove(value)
+                        return self._commit(libraries, self.getFolderTags())
+        return False
 
     # --------------------------------------------------------
     # Method: getLibraries
@@ -415,16 +488,9 @@ class LibraryManager:
         kept = [library for library in libraries if library.get("id") != library_id]
         if len(kept) == len(libraries):
             return False
-        self._saveLibraries(kept)
-        folder_tags = self.getFolderTags()
-        removed = False
-        for key, record in list(folder_tags.items()):
-            if isinstance(record, dict) and record.get("library_id") == library_id:
-                folder_tags.pop(key, None)
-                removed = True
-        if removed:
-            self._saveFolderTags(folder_tags)
-        return True
+        tags = {key: r for key, r in self.getFolderTags().items()
+                if not isinstance(r, dict) or r.get("library_id") != library_id}
+        return self._commit(kept, tags)
 
     # --------------------------------------------------------
     # Method: addRoot
@@ -432,7 +498,7 @@ class LibraryManager:
     #          the marker used to find it later.
     # --------------------------------------------------------
     def addRoot(self, library_id, root_path, root_name=""):
-        root_path = normalizePath(root_path)
+        root_path = displayPath(root_path)
         if not library_id or not root_path or not os.path.isdir(root_path):
             return None
         library = self._findLibrary(library_id)
@@ -441,13 +507,13 @@ class LibraryManager:
 
         root_name = (root_name or "").strip()
         for existing in library.get("roots", []):
-            if normalizePath(existing.get("path", "")) == root_path:
+            if normalizePath(existing.get("path", "")) == normalizePath(root_path):
                 existing["is_available"] = True
                 existing["last_seen_path"] = root_path
                 if root_name:
                     existing["name"] = root_name
+                existing["marker_warning"] = not self._writeMarker(root_path, library, existing)
                 self._saveLibraries(self.getLibraries())
-                self._writeMarker(root_path, library, existing)
                 return {"library": library, "root": existing}
 
         root = {
@@ -458,8 +524,8 @@ class LibraryManager:
             "is_available": True,
         }
         library.setdefault("roots", []).append(root)
+        root["marker_warning"] = not self._writeMarker(root_path, library, root)
         self._saveLibraries(self.getLibraries())
-        self._writeMarker(root_path, library, root)
         return {"library": library, "root": root}
 
     # --------------------------------------------------------
@@ -469,7 +535,7 @@ class LibraryManager:
     # --------------------------------------------------------
     def registerLibraryRoot(self, library_name, root_path, root_name="", description=""):
         library_name = (library_name or "").strip()
-        root_path = normalizePath(root_path)
+        root_path = displayPath(root_path)
         if not library_name or not root_path or not os.path.isdir(root_path):
             return None
 
@@ -512,7 +578,8 @@ class LibraryManager:
     #          on disk is left alone, including its marker.
     # --------------------------------------------------------
     def removeRoot(self, library_id, root_id):
-        library = self._findLibrary(library_id)
+        libraries = copy.deepcopy(self.getLibraries())
+        library = next((lib for lib in libraries if lib["id"] == library_id), None)
         if library is None:
             return False
         roots = library.get("roots", [])
@@ -520,18 +587,9 @@ class LibraryManager:
         if len(kept) == len(roots):
             return False
         library["roots"] = kept
-        self._saveLibraries(self.getLibraries())
-        folder_tags = self.getFolderTags()
-        removed = False
-        for key, record in list(folder_tags.items()):
-            if not isinstance(record, dict):
-                continue
-            if record.get("library_id") == library_id and record.get("root_id") == root_id:
-                folder_tags.pop(key, None)
-                removed = True
-        if removed:
-            self._saveFolderTags(folder_tags)
-        return True
+        tags = {key: r for key, r in self.getFolderTags().items()
+                if not isinstance(r, dict) or (r.get("library_id"), r.get("root_id")) != (library_id, root_id)}
+        return self._commit(libraries, tags)
 
     # --------------------------------------------------------
     # Method: locateRoot
@@ -539,7 +597,7 @@ class LibraryManager:
     #          and rewrite its marker there.
     # --------------------------------------------------------
     def locateRoot(self, library_id, root_id, new_path):
-        new_path = normalizePath(new_path)
+        new_path = displayPath(new_path)
         if not new_path or not os.path.isdir(new_path):
             return None
         library = self._findLibrary(library_id)
@@ -547,17 +605,19 @@ class LibraryManager:
         if root is None:
             return None
         for other in library.get("roots", []):
-            if other.get("id") != root_id and normalizePath(other.get("path", "")) == new_path:
+            if other.get("id") != root_id and normalizePath(other.get("path", "")) == normalizePath(new_path):
                 return None
 
         old_path = normalizePath(root.get("path", ""))
-        if old_path and old_path != new_path:
+        if not self._writeMarker(new_path, library, root):
+            return None
+        root.pop("marker_warning", None)
+        if old_path and old_path != normalizePath(new_path):
             self._removeMarkerIfMatch(old_path, library_id, root_id)
         root["path"] = new_path
         root["last_seen_path"] = new_path
         root["is_available"] = True
         self._saveLibraries(self.getLibraries())
-        self._writeMarker(new_path, library, root)
         self._refreshResolvedFolderPaths()
         return root
 
@@ -618,7 +678,8 @@ class LibraryManager:
     #          folder that used it.
     # --------------------------------------------------------
     def deleteField(self, library_id, field_id):
-        library = self._findLibrary(library_id)
+        libraries = copy.deepcopy(self.getLibraries())
+        library = next((lib for lib in libraries if lib["id"] == library_id), None)
         if library is None or not field_id:
             return False
         fields = library.get("fields", [])
@@ -626,10 +687,7 @@ class LibraryManager:
         if len(kept) == len(fields):
             return False
         library["fields"] = kept
-        self._saveLibraries(self.getLibraries())
-
-        folder_tags = self.getFolderTags()
-        changed = False
+        folder_tags = copy.deepcopy(self.getFolderTags())
         for key, record in list(folder_tags.items()):
             if not isinstance(record, dict) or record.get("library_id") != library_id:
                 continue
@@ -637,13 +695,9 @@ class LibraryManager:
             if field_id in values:
                 values.pop(field_id, None)
                 record["fields"] = values
-                changed = True
             if not self._recordHasValues(record):
                 folder_tags.pop(key, None)
-                changed = True
-        if changed:
-            self._saveFolderTags(folder_tags)
-        return True
+        return self._commit(libraries, folder_tags)
 
     # --------------------------------------------------------
     # Method: getFieldValues
@@ -651,15 +705,47 @@ class LibraryManager:
     #          their stored spelling.
     # --------------------------------------------------------
     def getFieldValues(self, library_id, field_id):
-        seen = {}
-        for record in self.getFolderTags().values():
-            if not isinstance(record, dict) or record.get("library_id") != library_id:
-                continue
-            for value in (record.get("fields") or {}).get(field_id, []):
-                key = foldText(value)
-                if key and key not in seen:
-                    seen[key] = value
-        return sorted(seen.values(), key=foldText)
+        return self.valueIndex(library_id)[0].get(field_id, [])
+
+    def applyFieldEdits(self, library_id, targets, before, edits):
+        """Revalidate the original identities and commit the entire edit together."""
+        libraries = copy.deepcopy(self.getLibraries())
+        library = next((lib for lib in libraries if lib["id"] == library_id), None)
+        if not library or not targets:
+            return False
+        tags = dict(self.getFolderTags())
+        mapping = {c["temp_id"]: self._ensureField(library, c["name"])["id"]
+                   for c in edits["created"] if c["temp_id"] in edits["fields"]}
+        known = {f["id"]: {valueKey(v): v for v in f.get("values", [])}
+                 for f in library["fields"]}
+        after = {}
+        for fid, values in edits["fields"].items():
+            fid = mapping.get(fid, fid)
+            if fid not in known:
+                return False
+            after[fid] = [known[fid].setdefault(valueKey(v), v) for v in _cleanValues(values)]
+        for field in library["fields"]:
+            field["values"] = list(known[field["id"]].values())
+        for path, key in targets:
+            context = self.resolveFolderContext(path, library_id)
+            if not context or context["folder_key"] != key:
+                return False
+            record = dict(tags.get(key, {}))
+            # Resolve new input against this folder too, preserving local historical spellings.
+            existing = record.get("fields", {})
+            local = {}
+            for fid, values in after.items():
+                spelling = {valueKey(v): v for v in existing.get(fid, [])}
+                local[fid] = [spelling.get(valueKey(v), v) for v in values]
+            merged = mergeFieldEdits(existing, before, local)
+            if merged or record.get("note"):
+                record.update(library_id=library_id, root_id=context["root"]["id"],
+                              relative_path=context["relative_path"], resolved_path=path,
+                              fields=merged)
+                tags[key] = record
+            else:
+                tags.pop(key, None)
+        return self._commit(libraries, tags)
 
     # --------------------------------------------------------
     # Method: setFolderFields
@@ -694,10 +780,11 @@ class LibraryManager:
             "library_id": context["library"]["id"],
             "root_id": context["root"]["id"],
             "relative_path": storeRelativePath(context["relative_path"]),
-            "resolved_path": normalizePath(folder_path),
+            "resolved_path": displayPath(folder_path),
             "fields": cleaned,
             "note": kept_note,
         }
+        self._seedValues(context["library"], [folder_tags[key]])
         self._saveFolderTags(folder_tags)
         return folder_tags[key]
 
@@ -719,7 +806,7 @@ class LibraryManager:
     #          When a library id is given, only that library matches.
     # --------------------------------------------------------
     def resolveFolderContext(self, folder_path, library_id=""):
-        folder_path = normalizePath(folder_path)
+        folder_path = displayPath(folder_path)
         if not folder_path or not os.path.isdir(folder_path):
             return None
 
@@ -728,10 +815,10 @@ class LibraryManager:
             if library_id and library.get("id") != library_id:
                 continue
             for root in library.get("roots", []):
-                root_path = normalizePath(root.get("path", ""))
-                if not root_path or not os.path.isdir(root_path):
+                root_path = displayPath(root.get("path", ""))
+                if not root_path or not isPathInsideRoot(folder_path, root_path):
                     continue
-                if not isPathInsideRoot(folder_path, root_path):
+                if not os.path.isdir(root_path):
                     continue
                 rel_path = storeRelativePath(os.path.relpath(folder_path, root_path))
                 matches.append({
@@ -782,7 +869,7 @@ class LibraryManager:
                 continue
 
             rel_path = storeRelativePath(record.get("relative_path", ""))
-            root_path = normalizePath(root.get("path", "")) if root.get("is_available") else ""
+            root_path = displayPath(root.get("path", "")) if root.get("is_available") else ""
             resolved_path = joinRoot(root_path, rel_path) if root_path else ""
             available = bool(root_path)
             if available:
@@ -834,7 +921,7 @@ class LibraryManager:
             if library.get("id") != library_id:
                 continue
             for root in library.get("roots", []):
-                root_path = normalizePath(root.get("path", ""))
+                root_path = displayPath(root.get("path", ""))
                 if root_path and os.path.isdir(root_path):
                     return root_path
         return ""
@@ -868,7 +955,8 @@ class LibraryManager:
                 "name": library.get("name", ""),
                 "description": library.get("description", ""),
                 "fields": [
-                    {"id": field.get("id", ""), "name": field.get("name", "")}
+                    {"id": field.get("id", ""), "name": field.get("name", ""),
+                     "values": field.get("values", [])}
                     for field in library.get("fields", [])
                 ],
                 "roots": [
@@ -915,7 +1003,7 @@ class LibraryManager:
             }
 
         libraries = [library for library in self.getLibraries() if library.get("id") != library_id]
-        folder_tags = self.getFolderTags()
+        folder_tags = dict(self.getFolderTags())
         if exists:
             for key, record in list(folder_tags.items()):
                 if isinstance(record, dict) and record.get("library_id") == library_id:
@@ -925,7 +1013,7 @@ class LibraryManager:
         for root in incoming.get("roots") or []:
             root_id = root.get("id") or str(uuid.uuid4())
             hint = root.get("hint_path") or ""
-            hint_norm = normalizePath(hint) if hint else ""
+            hint_norm = displayPath(hint) if hint else ""
             available = False
             path_now = ""
             if hint_norm and os.path.isdir(hint_norm):
@@ -958,6 +1046,7 @@ class LibraryManager:
             fields.append({
                 "id": field.get("id") or str(uuid.uuid4()),
                 "name": field_name,
+                "values": field.get("values", []) if isinstance(field.get("values"), list) else [],
             })
 
         library = {
@@ -968,7 +1057,6 @@ class LibraryManager:
             "roots": roots,
         }
         libraries.append(library)
-        self._saveLibraries(libraries)
 
         allowed = {field["id"] for field in fields}
         root_ids = {root["id"] for root in roots}
@@ -1002,7 +1090,10 @@ class LibraryManager:
                 "fields": cleaned,
                 "note": note,
             }
-        self._saveFolderTags(folder_tags)
+        self._seedValues(library, [r for r in folder_tags.values()
+                                   if isinstance(r, dict) and r.get("library_id") == library_id])
+        if not self._commit(libraries, folder_tags):
+            return None
         if refresh:
             self.refreshLibraries()
         restored = self._findLibrary(library_id)
@@ -1165,6 +1256,10 @@ class LibraryManager:
     # --------------------------------------------------------
     def _writeMarker(self, root_path, library, root):
         marker_path = os.path.join(root_path, LIBRARY_MARKER_FILENAME)
+        if os.path.lexists(marker_path):
+            existing = readLibraryMarker(root_path) or {}
+            if (existing.get("library_id"), existing.get("root_id")) != (library["id"], root["id"]):
+                return False
         data = {
             "version": LIBRARY_MARKER_VERSION,
             "library_id": library.get("id", ""),
@@ -1245,9 +1340,11 @@ class LibraryManager:
                 if cancel_check and cancel_check():
                     return {}
                 key = (library.get("id", ""), root.get("id", ""))
-                root_path = normalizePath(root.get("path", ""))
+                root_path = displayPath(root.get("path", ""))
                 marker = readLibraryMarker(root_path) if root_path and os.path.isdir(root_path) else None
-                if marker and marker.get("library_id") == key[0] and marker.get("root_id") == key[1]:
+                if root.get("marker_warning") and os.path.isdir(root_path):
+                    discovered[key] = root_path
+                elif marker and marker.get("library_id") == key[0] and marker.get("root_id") == key[1]:
                     discovered[key] = root_path
                 else:
                     missing_keys.add(key)
@@ -1261,7 +1358,7 @@ class LibraryManager:
             for candidate_path, marker in findMarkerDirectories(base_path, cancel_check=cancel_check):
                 key = (marker.get("library_id", ""), marker.get("root_id", ""))
                 if key in missing_keys:
-                    discovered[key] = normalizePath(candidate_path)
+                    discovered[key] = displayPath(candidate_path)
                     missing_keys.remove(key)
                 if not missing_keys:
                     return discovered
