@@ -7,7 +7,7 @@ Bump APP_VERSION here and record changes in CHANGELOG.md for every release.
 # Public constants
 # ------------------------------------------------------------
 APP_NAME = "Waypane"
-APP_VERSION = "0.30.0"
+APP_VERSION = "0.30.1"
 
 
 def getWindowTitle():

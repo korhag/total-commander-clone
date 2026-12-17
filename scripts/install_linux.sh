@@ -180,14 +180,11 @@ create_venv_and_install() {
     exit 1
   fi
   ensure_venv_pip "$venv_python"
-  if [[ ! -x "$VENV_DIR/bin/pip" ]]; then
-    err "venv exists but pip not found inside it."
-    exit 1
-  fi
-  "$VENV_DIR/bin/pip" install --upgrade pip
+  # The pip script can still point to the old interpreter after a folder rename.
+  "$venv_python" -m pip install --upgrade pip
   if [[ -f "$ROOT/$REQUIREMENTS" ]]; then
     info "Installing packages from $REQUIREMENTS ..."
-    "$VENV_DIR/bin/pip" install -r "$ROOT/$REQUIREMENTS"
+    "$venv_python" -m pip install -r "$ROOT/$REQUIREMENTS"
   else
     warn "No $REQUIREMENTS; skipping package install."
   fi

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-16
+
+### Fixed
+
+- **Linux installer** — Reinstalling after a folder rename now refreshes packages and restores the app-menu shortcut even when the pip script points to the old folder.
+
 ## [0.30.0] - 2026-12-15
 
 ### Added
