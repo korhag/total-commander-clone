@@ -1,36 +1,46 @@
-"""Unattended copy and move worker.
-
-Each file is committed independently. Issues are returned to the queue for
-review instead of blocking the worker while other files are waiting.
-"""
+"""Per-file transfers with optional interactive conflict resolution."""
 import ctypes
 from contextlib import ExitStack
 import errno
+import hashlib
 import os
 import shutil
 import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from size_format import formatFileSize
-from transfer_file_safety import DestinationChanged, DestinationSnapshot, RecoveryRequired, replace_with_backup
+from transfer_file_safety import (
+    DestinationChanged, DestinationSnapshot, RecoveryRequired, VerificationFailed,
+    replace_with_backup, set_aside_unverified,
+)
 from transfer_ledger import TransferLedger, digest
 from windows_file_safety import LockedFile, change_token, handle_change_token, open_stream, stream_names, unique_backup
 
 
 class Cancelled(Exception):
-    pass
+    def __str__(self):
+        return 'Transfer cancelled.'
+
+
+def _stat_signature(item):
+    mode = item.st_mode
+    if os.name == 'nt' and stat.S_ISREG(mode):
+        # Windows lstat infers these bits from the extension. An open
+        # descriptor and a recovery link can have different or no extensions.
+        mode &= ~(stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return item.st_dev, item.st_ino, mode, item.st_size, item.st_mtime_ns
 
 
 def path_signature(path):
     """Identity and content metadata, or None when a path no longer exists."""
     try:
-        item = os.lstat(path)
-        return (item.st_dev, item.st_ino, item.st_mode, item.st_size, item.st_mtime_ns)
+        return _stat_signature(os.lstat(path))
     except FileNotFoundError:
         return None
 
@@ -53,7 +63,10 @@ def destination_fingerprint(path):
     if signature is None:
         return None
     if stat.S_ISREG(signature[2]):
-        return DestinationSnapshot(source_fingerprint(path), change_token(path))
+        identity = source_fingerprint(path)
+        if not identity or identity[0] != signature:
+            raise DestinationChanged('The destination changed while it was being checked.')
+        return DestinationSnapshot(identity, change_token(path))
     return DestinationSnapshot(signature, None)
 
 
@@ -118,14 +131,25 @@ def _numbered_path(path):
     return candidate
 
 
+def transfer_counts(result):
+    parts = [f"{result['copied']:,} copied", f"{result['moved']:,} moved"]
+    for key, label in (('folders', 'folder{s} moved'), ('created', 'folder{s} created'),
+                       ('skipped', 'skipped'), ('failed', 'failed'), ('retained', 'original{s} kept')):
+        count = result[key]
+        if count:
+            parts.append(f"{count:,} {label.format(s='' if count == 1 else 's')}")
+    return ' · '.join(parts)
+
+
 class ResilientTransferWorker(QThread):
     progressChanged = pyqtSignal(int, str, str)
     operationFinished = pyqtSignal(bool, str)
     errorOccurred = pyqtSignal(str, str)
+    conflictDetected = pyqtSignal(str, str, str)
 
     def __init__(self, operation, sources, destination, parent=None, *,
                  relative_paths=None, pairs=None, choice=None, expected=None, cleanup_roots=None,
-                 ledger=None):
+                 ledger=None, interactive=False):
         super().__init__(parent)
         self.operation = operation
         self.sources = list(sources)
@@ -137,6 +161,10 @@ class ResilientTransferWorker(QThread):
         self.cleanup_roots = cleanup_roots or {}
         self.ledger = ledger if ledger is not None else TransferLedger()
         self.cancelled = False
+        self.interactive = interactive
+        self._condition = threading.Condition()
+        self._response = None
+        self._policies = {}
         self.result = None
         self.issues = []
         self._issue_paths = set()
@@ -147,30 +175,53 @@ class ResilientTransferWorker(QThread):
         self.warning_count = 0
         self.completed_pairs = []
         self.files_done = 0
+        self.files_moved = 0
+        self.skipped = 0
+        self.retained = 0
+        self.folders_created = 0
         self.folders_renamed = 0
         self.bytes_done = 0
         self.bytes_written = 0
         self.current_bytes = 0
         self.current_total = 0
+        self.check_contents = False
+        self.verifying = False
         self.single_file = False
         self.started = 0
         self.last_update = 0
 
     def cancel(self):
-        self.cancelled = True
+        with self._condition:
+            self.cancelled = True
+            self._condition.notify_all()
+
+    def setConflictResponse(self, choice, apply_to_all=False):
+        with self._condition:
+            self._response = choice, apply_to_all
+            self._condition.notify_all()
+
+    def _ask_conflict(self, source, dest, kind):
+        if kind in self._policies:
+            return self._policies[kind]
+        with self._condition:
+            self._check()
+            self._response = None
+            self.conflictDetected.emit(source, dest, kind)
+            self._condition.wait_for(lambda: self.cancelled or self._response is not None)
+            self._check()
+            choice, remember = self._response
+        if choice in (None, 'cancel'):
+            raise Cancelled()
+        if remember:
+            self._policies[kind] = choice
+        return choice
 
     def _check(self):
         if self.cancelled:
             raise Cancelled()
 
-    def _issue(self, kind, source, dest, message):
-        issue = dict(kind=kind, source=source, destination=dest, error=str(message))
-        if kind == 'conflict':
-            try:
-                issue['destination_signature'] = destination_fingerprint(dest)
-            except OSError:
-                issue['destination_signature'] = None
-        self.issues.append(issue)
+    def _record_remaining(self, source):
+        """Do not re-report a skipped or failed child as a new move source."""
         path = os.path.normcase(os.path.normpath(source)) if source else ''
         if path:
             self._issue_paths.add(path)
@@ -181,6 +232,21 @@ class ResilientTransferWorker(QThread):
                 if next_parent == parent:
                     break
                 parent = next_parent
+
+    def _skip(self, source):
+        self.skipped += 1
+        self._record_remaining(source)
+        self._progress(source)
+
+    def _issue(self, kind, source, dest, message):
+        issue = dict(kind=kind, source=source, destination=dest, error=str(message))
+        if kind == 'conflict':
+            try:
+                issue['destination_signature'] = destination_fingerprint(dest)
+            except OSError:
+                issue['destination_signature'] = None
+        self.issues.append(issue)
+        self._record_remaining(source)
         if kind == 'conflict':
             self.conflict_count += 1
         elif kind in ('metadata', 'cleanup'):
@@ -201,11 +267,17 @@ class ResilientTransferWorker(QThread):
                  f'{self.warning_count:,} warnings']
         if self.folders_renamed:
             parts.append(f'{self.folders_renamed:,} folders moved')
+        if self.skipped:
+            parts.append(f'{self.skipped:,} skipped')
+        if self.verifying:
+            parts.insert(0, 'Verifying')
         if self.current_total:
             parts.append(f'current file {formatFileSize(self.current_bytes)} / {formatFileSize(self.current_total)}')
         percent = -1
         if self.single_file and self.current_total:
-            percent = min(100, self.current_bytes * 100 // self.current_total)
+            total = self.current_total * (2 if self.check_contents else 1)
+            done = self.current_bytes + (self.current_total if self.verifying else 0)
+            percent = min(99, done * 100 // total)
         self.progressChanged.emit(percent, source, ' · '.join(parts))
 
     def _pairs(self):
@@ -239,6 +311,7 @@ class ResilientTransferWorker(QThread):
                     continue
                 if relation == 'same':
                     if self.operation == 'move':
+                        self._skip(source)
                         self.completed_pairs.append((source, dest))
                         continue
                     dest = _numbered_path(dest)
@@ -255,15 +328,25 @@ class ResilientTransferWorker(QThread):
         self.current_total = 0
         self._progress('', True)
         self.result = dict(issues=self.issues, files=self.files_done,
-                           folders=self.folders_renamed, bytes=self.bytes_done,
-                           cancelled=self.cancelled)
-        status = 'Cancelled' if self.cancelled else ('Completed with issues' if self.issues else 'Completed')
-        message = (f'{status} · {self.files_done:,} files · '
-                   f'{self.error_count:,} errors · {self.conflict_count:,} conflicts · '
-                   f'{self.warning_count:,} warnings')
-        if self.folders_renamed:
-            message += f' · {self.folders_renamed:,} folders moved'
-        self.operationFinished.emit(not self.cancelled and not self.issues, message)
+                           copied=self.files_done - self.files_moved, moved=self.files_moved,
+                           folders=self.folders_renamed, created=self.folders_created,
+                           skipped=self.skipped, retained=self.retained, failed=self.error_count,
+                           bytes=self.bytes_done, cancelled=self.cancelled)
+        done = self.files_done or self.folders_renamed
+        if self.cancelled:
+            status = 'Cancelled'
+        elif self.issues:
+            status = 'Partial transfer' if done else 'Transfer failed'
+        elif self.skipped:
+            status = 'Partial transfer' if done or self.folders_created else 'Skipped'
+        else:
+            status = 'Completed'
+        message = f'{status} · {transfer_counts(self.result)}'
+        if self.conflict_count:
+            message += f' · {self.conflict_count:,} conflicts'
+        if self.warning_count:
+            message += f' · {self.warning_count:,} warnings'
+        self.operationFinished.emit(not (self.cancelled or self.issues or self.skipped), message)
 
     def _prune_source_parents(self, source, root, dest):
         parent = os.path.dirname(os.path.normpath(source))
@@ -283,6 +366,48 @@ class ResilientTransferWorker(QThread):
             if key == boundary:
                 break
             parent = os.path.dirname(parent)
+
+    def _resolve_existing(self, src, dst, info, dest_info):
+        """Return the chosen path and the exact file authorized for replacement."""
+        folder = stat.S_ISDIR(info.st_mode)
+        kind = 'mixed'
+        if not _is_link(dest_info):
+            if folder and stat.S_ISDIR(dest_info.st_mode):
+                kind = 'folders'
+            elif not folder and stat.S_ISREG(dest_info.st_mode):
+                kind = 'files'
+        if self.choice == 'keep_both':
+            return _numbered_path(dst), None
+        if dst in self.expected and self.choice == 'replace':
+            choice, snapshot = 'replace', self.expected[dst]
+        elif self.interactive:
+            snapshot = destination_fingerprint(dst) if kind != 'mixed' else None
+            source_change = change_token(src) if not folder else None
+            choice = self._ask_conflict(src, dst, kind)
+            self._check()
+            if choice == 'skip':
+                self._skip(src)
+                return None, None
+            if (_stat_signature(info) != path_signature(src)
+                    or (not folder and source_change != change_token(src))):
+                raise OSError('The source changed while you were deciding. Please check it and retry.')
+            if choice == 'keep_both':
+                return _numbered_path(dst), None
+        elif kind == 'folders':
+            return dst, None
+        else:
+            self._issue('conflict', src, dst, 'An item already exists at the destination.')
+            return None, None
+
+        if not snapshot or snapshot != destination_fingerprint(dst):
+            self._issue('conflict', src, dst, 'Destination changed after you reviewed it.')
+            return None, None
+        if kind == 'folders' and choice == 'merge':
+            return dst, None
+        if kind == 'files' and choice == 'replace':
+            return dst, snapshot
+        self._issue('conflict', src, dst, 'This kind of item cannot be replaced safely.')
+        return None, None
 
     def _transfer_tree(self, source, dest):
         # Process entries as they are enumerated, keeping only one iterator per
@@ -354,24 +479,18 @@ class ResilientTransferWorker(QThread):
                             unchanged = False
                         if unchanged:
                             continue
-                    if self.choice == 'replace' and dst in self.expected:
-                        if self.expected[dst] != destination_fingerprint(dst):
-                            self._issue('conflict', src, dst, 'Destination changed after you reviewed it.')
+                    replacing = None
+                    if dest_info is not None:
+                        original_dst = dst
+                        dst, replacing = self._resolve_existing(src, dst, info, dest_info)
+                        if dst is None:
                             continue
-                    merge = bool(is_dir and dest_info and stat.S_ISDIR(dest_info.st_mode) and not _is_link(dest_info))
-                    replacing = False
-                    if dest_info and not merge:
-                        if self.choice == 'keep_both':
-                            dst = _numbered_path(dst)
+                        if dst != original_dst:
                             dest_info = None
-                        elif self.choice == 'replace' and not is_dir and stat.S_ISREG(dest_info.st_mode) and not _is_link(dest_info):
-                            if self.expected.get(dst) != destination_fingerprint(dst):
-                                self._issue('conflict', src, dst, 'Destination changed after you reviewed it.')
-                                continue
-                            replacing = True
-                        else:
-                            self._issue('conflict', src, dst, 'An item already exists at the destination.')
-                            continue
+                    elif self.choice == 'replace' and dst in self.expected:
+                        self._issue('conflict', src, dst, 'Destination disappeared after you reviewed it.')
+                        continue
+                    self._check()
                     os.makedirs(os.path.dirname(dst), exist_ok=True)
                     if self.operation == 'move' and dest_info is None:
                         try:
@@ -380,6 +499,7 @@ class ResilientTransferWorker(QThread):
                                     self.folders_renamed += 1
                                 else:
                                     self.files_done += 1
+                                    self.files_moved += 1
                                 self._progress(src)
                                 continue
                         except FileExistsError:
@@ -393,6 +513,7 @@ class ResilientTransferWorker(QThread):
                         created = dest_info is None
                         if dest_info is None:
                             os.mkdir(dst)
+                            self.folders_created += 1
                         if not self._copy_directory_streams(src, dst):
                             unreadable.add(src)
                         stack.append(('finish', src, dst, created, info))
@@ -432,12 +553,18 @@ class ResilientTransferWorker(QThread):
             for suffix in names:
                 self._check()
                 with open_stream(source + suffix) as incoming, open(dest + suffix, 'xb') as out:
+                    expected = os.fstat(incoming.fileno()).st_size
+                    written = 0
                     while True:
                         self._check()
                         block = incoming.read(1024 * 1024)
                         if not block:
                             break
-                        out.write(block)
+                        if out.write(block) != len(block):
+                            raise OSError('Incomplete folder stream write.')
+                        written += len(block)
+                if written != expected or os.stat(dest + suffix).st_size != expected:
+                    raise OSError('Incomplete folder stream copy.')
             if names and self.operation == 'move':
                 self._issue('cleanup', source, dest,
                             'The original folder was kept because its additional data could not be locked safely.')
@@ -447,13 +574,123 @@ class ResilientTransferWorker(QThread):
             self._issue('metadata', source, dest, f'Could not preserve folder additional data: {exc}')
             return False
 
+    def _write_stream(self, source, reader, out, expected_size):
+        checksum = hashlib.sha256() if self.check_contents else None
+        written = 0
+        while True:
+            self._check()
+            block = reader.read(1024 * 1024)
+            if not block:
+                break
+            if out.write(block) != len(block):
+                raise OSError('The destination accepted only part of a write.')
+            if checksum:
+                checksum.update(block)
+            written += len(block)
+            self.bytes_written += len(block)
+            self.current_bytes += len(block)
+            self._progress(source)
+        if written != expected_size:
+            raise OSError(f'Incomplete copy. Expected {expected_size:,} bytes and read {written:,}.')
+        return checksum.digest() if checksum else None
+
+    def _verify_output(self, dest, staged, checksums, locks):
+        """Verify the published file before releasing any previous copy."""
+        with ExitStack() as guard:
+            if checksums and os.name == 'nt':
+                output = guard.enter_context(LockedFile(dest))
+                readers = {'': guard.enter_context(output.reader())}
+                for suffix in checksums:
+                    if suffix:
+                        readers[suffix] = guard.enter_context(open_stream(dest + suffix))
+            elif checksums:
+                readers = {'': guard.enter_context(open(dest, 'rb'))}
+            snapshot = destination_fingerprint(dest)
+            if not snapshot or snapshot.identity != staged:
+                raise VerificationFailed('The destination is missing or differs from the staged file.')
+            if checksums:
+                self.verifying = True
+                self.current_bytes = 0
+                self._progress(dest, self.single_file)
+                for suffix, expected in checksums.items():
+                    checksum = hashlib.sha256()
+                    while True:
+                        self._check()
+                        block = readers[suffix].read(1024 * 1024)
+                        if not block:
+                            break
+                        checksum.update(block)
+                        self.current_bytes += len(block)
+                        self._progress(dest)
+                    if checksum.digest() != expected:
+                        raise VerificationFailed(f'The contents of {dest}{suffix} do not match the source.')
+                if destination_fingerprint(dest) != snapshot:
+                    raise VerificationFailed('The destination changed during verification.')
+                self._check()
+                # Protect the verified result through backup or source removal.
+                locks.enter_context(guard.pop_all())
+            return snapshot
+
+    def _publish(self, source, dest, temporary, output_identity, staged, checksums, replacing, stack):
+        """Return the verified destination, keeping prior data recoverable until then."""
+        committed_destination = None
+
+        def verify():
+            nonlocal committed_destination
+            try:
+                committed_destination = self._verify_output(dest, staged, checksums, stack)
+            except Cancelled:
+                # Return the unchanged output to staging so cancellation
+                # can restore the old file without leaving a duplicate.
+                if os.name == 'nt' and output_identity.st_ino:
+                    with LockedFile(dest, delete=True, read=False) as output:
+                        if source_fingerprint(dest) == staged:
+                            if not os.path.lexists(temporary):
+                                output.rename(temporary)
+                            elif os.path.samestat(output_identity, os.lstat(temporary)):
+                                output.delete(validate=lambda: source_fingerprint(dest) == staged)
+                raise
+            except OSError as exc:
+                detail = f'The destination could not be verified. The original was kept. {exc}'
+                if replacing or isinstance(exc, VerificationFailed):
+                    try:
+                        recovery = set_aside_unverified(dest, output_identity)
+                        if recovery:
+                            detail += f' Unverified output kept at {recovery}'
+                    except OSError as error:
+                        detail += f' Unable to move the unverified output aside. {error}'
+                raise OSError(detail) from exc
+            finally:
+                self.verifying = False
+
+        if replacing:
+            try:
+                backup = replace_with_backup(temporary, dest, replacing, destination_fingerprint,
+                                             self._commit_new, verify=verify)
+            except DestinationChanged as exc:
+                self._issue('conflict', source, dest, exc)
+                return
+            except RecoveryRequired as exc:
+                self._issue('cleanup', source, exc.backup, exc)
+                return
+            if backup:
+                self._issue('cleanup', source, backup, 'The previous destination was kept as a backup because it changed or could not be removed safely.')
+        elif not self._commit_new(temporary, dest):
+            self._issue('conflict', source, dest, 'An item appeared at the destination.')
+            return
+        else:
+            verify()
+        return committed_destination
+
     def _copy_file(self, source, dest, before, replacing):
         fd, temporary = tempfile.mkstemp(prefix='.waypane-', dir=os.path.dirname(dest))
-        written = 0
         source_backup = None
         source_marked_for_removal = False
-        committed_destination = None
+        self.check_contents = bool(replacing) or self.operation == 'move'
+        output_identity = None
+        checksums = {}
         try:
+            output_identity = os.fstat(fd)
             self.current_total = before.st_size
             self.current_bytes = 0
             with ExitStack() as stack:
@@ -466,40 +703,29 @@ class ResilientTransferWorker(QThread):
                 out = stack.enter_context(os.fdopen(fd, 'wb'))
                 fd = None
                 opened = os.fstat(incoming.fileno())
-                original = (before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns)
-                if (opened.st_dev, opened.st_ino, opened.st_mode, opened.st_size, opened.st_mtime_ns) != original:
+                if _stat_signature(opened) != _stat_signature(before):
                     raise OSError('Source changed before copying began.')
                 original_fingerprint = source_fingerprint(source)
+                if not original_fingerprint or original_fingerprint[0] != _stat_signature(opened):
+                    raise OSError('The source changed while it was being opened.')
+                if self.operation == 'move':
+                    self.retained += 1
                 source_change = (lambda: handle_change_token(lock.handle, source)) if lock else (lambda: change_token(source))
                 original_change = source_change()
                 stream_readers = []
                 self.current_total += sum(size for _suffix, size, _mtime in original_fingerprint[1])
-                for suffix, _size, _mtime in original_fingerprint[1]:
-                    stream_readers.append((suffix, stack.enter_context(open_stream(source + suffix))))
-                while True:
-                    self._check()
-                    block = incoming.read(1024 * 1024)
-                    if not block:
-                        break
-                    out.write(block)
-                    written += len(block)
-                    self.bytes_written += len(block)
-                    self.current_bytes = written
-                    self._progress(source)
+                for suffix, size, _mtime in original_fingerprint[1]:
+                    stream_readers.append((suffix, size, stack.enter_context(open_stream(source + suffix))))
+                main_hash = self._write_stream(source, incoming, out, before.st_size)
                 out.close()
-                for suffix, reader in stream_readers:
+                if self.check_contents:
+                    checksums[''] = main_hash
+                for suffix, size, reader in stream_readers:
                     try:
                         with open(temporary + suffix, 'wb') as stream_out:
-                            while True:
-                                self._check()
-                                block = reader.read(1024 * 1024)
-                                if not block:
-                                    break
-                                stream_out.write(block)
-                                written += len(block)
-                                self.bytes_written += len(block)
-                                self.current_bytes = written
-                                self._progress(source)
+                            stream_hash = self._write_stream(source, reader, stream_out, size)
+                            if self.check_contents:
+                                checksums[suffix] = stream_hash
                     except OSError as exc:
                         raise OSError(f'Could not preserve additional file data ({suffix}). The original was kept. {exc}') from exc
                 if source_fingerprint(source) != original_fingerprint or source_change() != original_change:
@@ -510,31 +736,18 @@ class ResilientTransferWorker(QThread):
                 except OSError as exc:
                     metadata_error = str(exc)
                 self._check()
-                if replacing:
-                    try:
-                        backup = replace_with_backup(temporary, dest, self.expected.get(dest), destination_fingerprint, self._commit_new)
-                    except DestinationChanged as exc:
-                        self._issue('conflict', source, dest, exc)
-                        return
-                    except RecoveryRequired as exc:
-                        self._issue('cleanup', source, exc.backup, exc)
-                        return
-                    if backup:
-                        self._issue('cleanup', source, backup, 'The previous destination was kept as a backup because it changed or could not be removed safely.')
-                elif not self._commit_new(temporary, dest):
-                    self._issue('conflict', source, dest, 'An item appeared at the destination.')
+                staged = source_fingerprint(temporary)
+                if (not staged or staged[0][:2] != (output_identity.st_dev, output_identity.st_ino)
+                        or staged[0][3] != before.st_size
+                        or [s[:2] for s in staged[1]] != [s[:2] for s in original_fingerprint[1]]):
+                    raise OSError('The staged file or its additional data did not match the source.')
+
+                committed_destination = self._publish(
+                    source, dest, temporary, output_identity, staged, checksums, replacing, stack)
+                if committed_destination is None:
                     return
                 self.files_done += 1
-                self.bytes_done += written
-                try:
-                    committed_destination = destination_fingerprint(dest)
-                except OSError as exc:
-                    detail = 'Data was written, but the destination could not be verified.'
-                    if self.operation == 'move':
-                        detail += ' The original was kept.'
-                    self._issue('cleanup' if self.operation == 'move' else 'metadata', source, dest,
-                                f'{detail} {exc}')
-                    return
+                self.bytes_done += self.current_total
                 if metadata_error:
                     self._issue('metadata', source, dest, f'File data copied, but some attributes could not be preserved: {metadata_error}')
                 if self.operation == 'copy':
@@ -546,8 +759,9 @@ class ResilientTransferWorker(QThread):
                         self._issue('metadata', source, dest,
                                     f'File copied, but some retry history could not be saved: {exc}')
                 if self.operation == 'move':
+                    self._check()
                     try:
-                        if source_fingerprint(source) != original_fingerprint:
+                        if source_fingerprint(source) != original_fingerprint or source_change() != original_change:
                             self._issue('cleanup', source, dest, 'Copied, but the original changed and was kept.')
                         elif lock is None:
                             self._issue('cleanup', source, dest, 'Copied, but the original was kept because safe removal is unavailable.')
@@ -560,21 +774,25 @@ class ResilientTransferWorker(QThread):
                             self._recovery_paths.add(os.path.normcase(os.path.normpath(source_backup)))
                             if source_fingerprint(source_backup) != original_fingerprint:
                                 raise OSError('The original changed before it could be safely moved.')
-                            lock.delete(validate=lambda: source_fingerprint(source) == original_fingerprint)
+                            lock.delete(validate=lambda: source_fingerprint(source) == original_fingerprint
+                                        and destination_fingerprint(dest) == committed_destination and not self.cancelled)
                             source_marked_for_removal = True
                     except (OSError, ValueError, NotImplementedError) as exc:
                         where = source_backup if source_backup and os.path.lexists(source_backup) else dest
                         self._issue('cleanup', source, where,
                                     f'Copied to {dest}, but the original could not be removed safely: {exc}')
             if source_backup and source_marked_for_removal:
-                self._finish_source_backup(source, source_backup, dest, original_fingerprint, committed_destination)
+                if self._finish_source_backup(source, source_backup, dest, original_fingerprint, committed_destination):
+                    self.files_moved += 1
+                    self.retained -= 1
         finally:
             if fd is not None:
                 os.close(fd)
             self.current_total = 0
             self.current_bytes = 0
             try:
-                os.unlink(temporary)
+                if output_identity and os.path.samestat(output_identity, os.lstat(temporary)):
+                    os.unlink(temporary)
             except FileNotFoundError:
                 pass
             except OSError as exc:
@@ -594,10 +812,12 @@ class ResilientTransferWorker(QThread):
                 if source_fingerprint(backup) != original or destination_fingerprint(dest) != committed:
                     raise OSError('The source or destination changed after copying.')
                 backup_lock.delete(validate=lambda: source_fingerprint(backup) == original
-                                   and destination_fingerprint(dest) == committed)
+                                   and destination_fingerprint(dest) == committed and not self.cancelled)
+            return True
         except (OSError, ValueError, NotImplementedError) as exc:
             self._issue('cleanup', source, backup,
                         f'Copied to {dest}. A recovery copy was kept at {backup}: {exc}')
+            return False
 
     @staticmethod
     def _commit_new(temporary, dest):

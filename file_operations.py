@@ -21,6 +21,7 @@ from folder_stats import FolderSizeWorker, folderTreeStats
 
 # Conflict resolution choices (used between worker and main thread)
 CONFLICT_OVERWRITE = "overwrite"
+CONFLICT_MERGE = "merge"
 CONFLICT_CANCEL = "cancel"
 CONFLICT_KEEP_BOTH = "keep_both"
 CONFLICT_SKIP = "skip"
@@ -352,11 +353,12 @@ def _formatConflictTime(ts):
 # ============================================================
 class ConflictDialog(QDialog):
 
-    def __init__(self, source_path, dest_path, operation_name, parent=None):
+    def __init__(self, source_path, dest_path, operation_name, parent=None, *, conflict_kind=None):
         super().__init__(parent)
         self.setWindowFlags(self.windowFlags() & ~Qt.WindowContextHelpButtonHint)
         self._choice = None
         self._apply_to_all = False
+        self._conflict_kind = conflict_kind
         self._workers = []
         self._source_path = source_path or ""
         self._dest_path = dest_path or ""
@@ -436,8 +438,15 @@ class ConflictDialog(QDialog):
         options_layout = QVBoxLayout(options)
         options_layout.setContentsMargins(0, 0, 0, 0)
         self._chk_apply_all = QCheckBox("Apply to remaining conflicts in this transfer")
-        self._chk_apply_all.toggled.connect(self._bulk_scope.setVisible)
-        options_layout.addWidget(self._chk_apply_all)
+        if conflict_kind:
+            self._options_toggle.hide()
+            scope = {'files': 'file conflicts', 'folders': 'folder conflicts',
+                     'mixed': 'type mismatches'}[conflict_kind]
+            self._chk_apply_all.setText(f"Apply to remaining {scope} in this transfer")
+            layout.addWidget(self._chk_apply_all)
+        else:
+            self._chk_apply_all.toggled.connect(self._bulk_scope.setVisible)
+            options_layout.addWidget(self._chk_apply_all)
         explanation = QLabel("Matching compares total size and, for folders, file count.")
         explanation.setWordWrap(True)
         options_layout.addWidget(explanation)
@@ -484,8 +493,26 @@ class ConflictDialog(QDialog):
 
         layout.addLayout(btn_layout)
 
+        if conflict_kind:
+            if conflict_kind == 'folders':
+                self._btn_overwrite.setText("Merge")
+                self._btn_overwrite.setToolTip("Keep existing contents and ask separately about conflicting files.")
+                intro.setText(f'{op}: "{name}" already exists. Merge keeps existing contents and checks files separately.')
+            elif conflict_kind == 'mixed':
+                self._btn_overwrite.hide()
+                intro.setText(f'{op}: "{name}" cannot safely replace the existing item. Choose a different name or skip it.')
+            # Enter must not accidentally authorize an overwrite.
+            self._btn_overwrite.setAutoDefault(False)
+            self._btn_cancel.setDefault(True)
+
         self._fillSides(src, dst)
-        self._startFolderWorkers(src, dst)
+        if conflict_kind == 'mixed':
+            for side, labels in ((src, self._src_labels), (dst, self._dst_labels)):
+                if side['is_dir']:
+                    labels['size'].setText('—')
+                    labels['contents'].setText('—')
+        else:
+            self._startFolderWorkers(src, dst)
         self._updateMatchButtons()
 
     def _boldLabel(self, text):
@@ -699,7 +726,7 @@ class ConflictDialog(QDialog):
         self.accept()
 
     def _onOverwrite(self):
-        self._finish(CONFLICT_OVERWRITE)
+        self._finish(CONFLICT_MERGE if self._conflict_kind == 'folders' else CONFLICT_OVERWRITE)
 
     def _onKeepBoth(self):
         self._finish(CONFLICT_KEEP_BOTH)
@@ -717,12 +744,14 @@ class ConflictDialog(QDialog):
         self._finish(CONFLICT_CANCEL)
 
     def _stopWorkers(self):
+        from recursive_scan_worker import retireThread, waitForThreads
+        retired = set()
         for w in self._workers:
-            try:
-                w.cancel()
-                w.wait(1500)
-            except Exception:
-                pass
+            w.setParent(None)
+            w.finishedOk.disconnect()
+            w.failed.disconnect()
+            retireThread(w, retired)
+        waitForThreads(retired, 0)
         self._workers = []
 
     def reject(self):

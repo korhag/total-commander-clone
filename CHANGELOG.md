@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-18
+
+### Changed
+
+- **Copy and Move** — Decide how to handle existing files and folders when Waypane encounters them. Merge folders, replace files, keep both or skip, and apply the choice to similar conflicts in the transfer.
+- **Transfer results** — See failures and retry options automatically, with separate counts for copied, moved, skipped and failed items and originals kept for safety.
+
+### Fixed
+
+- **Windows executables** — Copy and replace EXE, BAT, CMD and COM files without false warnings that the file changed.
+- **Transfer verification** — Check file and stream sizes and verify contents before discarding a previous destination or removing a move source. Keep recovery copies when a safe rollback is impossible.
+
 ## [0.30.1] - 2026-12-16
 
 ### Fixed

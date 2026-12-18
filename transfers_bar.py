@@ -20,6 +20,7 @@ from file_operation_queue import (
     STATUS_PARTIAL,
     STATUS_FAILED,
     STATUS_CANCELLED,
+    STATUS_SKIPPED,
 )
 from file_operations import FileOperationWorker, explainFileError
 
@@ -32,9 +33,10 @@ def _statusText(status):
         STATUS_PENDING: "Queued",
         STATUS_RUNNING: "Running",
         STATUS_COMPLETED: "Done",
-        STATUS_PARTIAL: "Completed with issues",
+        STATUS_PARTIAL: "Partial transfer",
         STATUS_FAILED: "Failed",
         STATUS_CANCELLED: "Cancelled",
+        STATUS_SKIPPED: "Skipped",
     }.get(status, status)
 
 
@@ -121,7 +123,7 @@ class TransfersBar(QFrame):
             self._cancel_btn.setVisible(True)
             self._cancel_btn.setEnabled(active.status == STATUS_RUNNING)
         elif issues:
-            self._summary_label.setText(f"Transfers finished · {issues:,} issues need review")
+            self._summary_label.setText(f"Transfers need attention · {issues:,} unresolved")
             self._progress.setVisible(False)
             self._cancel_btn.setVisible(False)
         else:
@@ -262,6 +264,7 @@ class TransferIssuesDialog(QDialog):
         self.resize(900, 500)
         layout = QVBoxLayout(self)
         self._heading = QLabel()
+        self._heading.setTextFormat(Qt.PlainText)
         self._heading.setWordWrap(True)
         layout.addWidget(self._heading)
         instruction = QLabel('Select issues to replace, keep both, retry, skip, or dismiss.')
@@ -334,8 +337,12 @@ class TransferIssuesDialog(QDialog):
             self._refresh()
 
     def _refresh(self):
-        self._heading.setText(f"{len(self._task.issues):,} issues · {self._task.summaryLabel()}")
+        self._heading.setText(f"{self._task.message}\n{self._task.summaryLabel()}")
         self._model.refresh()
+        if self._model.items:
+            self._table.selectRow(0)
+        elif self.isVisible():
+            self.close()
         self._showSelection()
 
 
@@ -405,7 +412,7 @@ class TransfersDetailsDialog(QDialog):
 
         self._clear_btn.setEnabled(
             any(
-                t.status in (STATUS_COMPLETED, STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED) and not t.issues
+                t.status not in (STATUS_RUNNING, STATUS_PENDING) and not t.issues
                 for t in self._queue.tasks()
             )
         )
@@ -421,7 +428,7 @@ class TransfersDetailsDialog(QDialog):
                 self._list_layout.removeWidget(row)
                 self._list_layout.insertWidget(index, row)
         self._clear_btn.setEnabled(any(
-            t.status in (STATUS_COMPLETED, STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED) and not t.issues
+            t.status not in (STATUS_RUNNING, STATUS_PENDING) and not t.issues
             for t in self._queue.tasks()))
 
     def onTaskAdded(self, task):
@@ -442,7 +449,7 @@ class TransfersDetailsDialog(QDialog):
             self._reorderRows()
         else:
             self._clear_btn.setEnabled(any(
-                t.status in (STATUS_COMPLETED, STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED) and not t.issues
+                t.status not in (STATUS_RUNNING, STATUS_PENDING) and not t.issues
                 for t in self._queue.tasks()))
 
     def onTaskFinished(self, task, success, message):
@@ -459,7 +466,7 @@ class TransfersDetailsDialog(QDialog):
 
     def _showIssues(self, task_id):
         task = next((item for item in self._queue.tasks() if item.id == task_id), None)
-        if not task:
+        if not task or not task.issues:
             return
         dialog = self._issue_dialogs.get(task_id)
         if dialog is None:

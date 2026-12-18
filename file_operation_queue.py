@@ -18,6 +18,7 @@ from file_operations import (
     ConflictDialog,
     CONFLICT_CANCEL,
     CONFLICT_KEEP_BOTH,
+    CONFLICT_OVERWRITE,
     _resolveConflictPath,
 )
 
@@ -31,6 +32,7 @@ STATUS_COMPLETED = "completed"
 STATUS_PARTIAL = "partial"
 STATUS_FAILED = "failed"
 STATUS_CANCELLED = "cancelled"
+STATUS_SKIPPED = "skipped"
 
 
 # ============================================================
@@ -320,7 +322,7 @@ class FileOperationQueue(QObject):
         previous = self._tasks
         self._tasks = [
             t for t in self._tasks
-            if t.status not in (STATUS_COMPLETED, STATUS_PARTIAL, STATUS_FAILED, STATUS_CANCELLED) or t.issues
+            if t.status in (STATUS_PENDING, STATUS_RUNNING) or t.issues
         ]
         retained = {id(task.transfer_ledger) for task in self._tasks}
         closed = set()
@@ -416,7 +418,7 @@ class FileOperationQueue(QObject):
         self._worker.progressChanged.connect(self._onProgress)
         self._worker.operationFinished.connect(self._onFinished)
         self._worker.errorOccurred.connect(self._onError)
-        if task.operation == "extract":
+        if task.operation in ("extract", "copy", "move"):
             self._worker.conflictDetected.connect(self._onConflictDetected)
         self._worker.start()
 
@@ -430,6 +432,7 @@ class FileOperationQueue(QObject):
                 choice=task.transfer_choice, expected=task.expected_destinations,
                 cleanup_roots=task.cleanup_roots,
                 ledger=task.transfer_ledger,
+                interactive=self._parent_window is not None,
             )
         if task.operation == FileOperationWorker.OPERATION_DELETE:
             from trash_worker import TrashWorker
@@ -483,26 +486,45 @@ class FileOperationQueue(QObject):
             return
         task.current_file = f"Error: {file_name} - {error_msg}"
 
-    def _onConflictDetected(self, source_path, dest_path, file_name):
+    def _onConflictDetected(self, source_path, dest_path, kind):
         task = self._current_task
         if not task or not self._worker:
             return
         worker = self._worker
+        if self.sender() is not None and self.sender() is not worker:
+            return
+        transferring = task.operation in ("copy", "move")
+        if transferring and worker.cancelled is True:
+            return
         op_name = {FileOperationWorker.OPERATION_COPY: "Copy", "extract": "Extract"}.get(task.operation, "Move")
-        dialog = ConflictDialog(source_path, dest_path, op_name, self._parent_window)
-        self._conflict_dialog = dialog
-        task.waiting_for_decision = True
-        self.taskUpdated.emit(task)
+        dialog = None
         try:
+            dialog = ConflictDialog(source_path, dest_path, op_name, self._parent_window,
+                                    conflict_kind=kind if transferring else None)
+            self._conflict_dialog = dialog
+            task.waiting_for_decision = True
+            self.taskUpdated.emit(task)
             accepted = dialog.exec_() == QDialog.Accepted
+            if self._current_task is not task or self._worker is not worker:
+                return
+            choice, apply_to_all = dialog.getChoice() if accepted else (CONFLICT_CANCEL, False)
+        except Exception:
+            # A failed GUI must never strand the worker in a wait.
+            worker.cancel()
+            raise
         finally:
             if self._conflict_dialog is dialog:
                 self._conflict_dialog = None
+            if dialog is not None:
+                dialog.deleteLater()
             task.waiting_for_decision = False
             self.taskUpdated.emit(task)
         if self._current_task is not task or self._worker is not worker:
             return
-        choice, apply_to_all = dialog.getChoice() if accepted else (CONFLICT_CANCEL, False)
+        if transferring:
+            worker.setConflictResponse('replace' if choice == CONFLICT_OVERWRITE else choice,
+                                       apply_to_all=apply_to_all)
+            return
         if not choice or choice == CONFLICT_CANCEL:
             worker.setConflictResponse(CONFLICT_CANCEL, apply_to_all=False)
             return
@@ -545,8 +567,11 @@ class FileOperationQueue(QObject):
             task.status = STATUS_COMPLETED
             if task.on_success:
                 task.on_success()
-        elif result and (result['files'] or result['folders']):
+        elif result and (result['files'] or result['folders'] or
+                         (result.get('created') and not task.issues)):
             task.status = STATUS_PARTIAL
+        elif result and result.get('skipped') and not task.issues:
+            task.status = STATUS_SKIPPED
         else:
             task.status = STATUS_FAILED
 
@@ -577,14 +602,17 @@ class FileOperationQueue(QObject):
             parts = [f"{result['files']:,} items sent to Trash"]
         elif task.operation == 'compress':
             parts = [f"{result['files']:,} items compressed"]
+        elif 'copied' in result:
+            from resilient_transfer import transfer_counts
+            parts = [transfer_counts(result)]
         else:
             parts = [f"{result['files']:,} files transferred"]
-        if result['folders']:
+        if result['folders'] and 'copied' not in result:
             parts.append(f"{result['folders']:,} folders moved")
         if task.issues:
             parts.append(f"{len(task.issues):,} issues still to review")
         else:
-            parts.append('Review finished; follow-up results appear as separate transfers')
+            parts.append('Review finished. Follow-up results appear as separate transfers')
         if task.dismissed_issue_count:
             parts.append(f"{task.dismissed_issue_count:,} skipped or dismissed")
         task.message = ' · '.join(parts)

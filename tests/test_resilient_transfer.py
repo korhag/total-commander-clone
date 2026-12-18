@@ -1,5 +1,6 @@
 """Copy/move outcomes, unattended recovery, and large size regressions."""
 import ctypes
+from datetime import datetime
 import os
 import tempfile
 import time
@@ -7,9 +8,9 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QDialog, QFileDialog
 
 from file_operation_queue import FileOperationQueue, STATUS_CANCELLED, STATUS_PARTIAL
 from folder_stats import FolderSizeWorker, folderTreeStats
@@ -56,6 +57,138 @@ class TransferWorkerTests(unittest.TestCase):
 
     def worker(self, operation='copy', source=None, **kwargs):
         return ResilientTransferWorker(operation, [source or self.source], self.target, **kwargs)
+
+    def test_copy_windows_executable_names_into_empty_folder(self):
+        for index, ext in enumerate(('exe', 'EXE', 'cmd', 'bat', 'com')):
+            write(os.path.join(self.source, f'plain{index}.{ext}'), ext.encode())
+        worker = self.worker()
+        worker.run()
+        self.assertEqual(worker.issues, [])
+        self.assertEqual(worker.result['copied'], 5)
+        for name in os.listdir(self.source):
+            self.assertEqual(read(os.path.join(self.target, 'source', name)), read(os.path.join(self.source, name)))
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows replacement and recovery handles')
+    def test_executable_move_overwrite_removes_only_verified_original(self):
+        source = os.path.join(self.source, 'app.exe')
+        dest = os.path.join(self.target, 'app.exe')
+        write(source, b'incoming')
+        write(dest, b'old')
+        worker = self.worker('move', source, choice='replace', expected={dest: destination_fingerprint(dest)})
+        worker.run()
+        self.assertEqual(worker.issues, [])
+        self.assertEqual(worker.result['moved'], 1)
+        self.assertEqual(worker.result['retained'], 0)
+        self.assertEqual(read(dest), b'incoming')
+        self.assertEqual(os.listdir(self.source), [])
+        self.assertEqual(os.listdir(self.target), ['app.exe'])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows replacement and recovery handles')
+    def test_bad_replacement_rolls_back_and_keeps_source(self):
+        for failure in ('truncate', 'missing', 'equal size', 'cancel'):
+            with self.subTest(failure=failure):
+                source = os.path.join(self.source, failure + '.exe')
+                dest = os.path.join(self.target, failure + '.exe')
+                write(source, b'incoming')
+                write(dest, b'old')
+                worker = self.worker('move', source, choice='replace', expected={dest: destination_fingerprint(dest)})
+                commit = worker._commit_new
+
+                def corrupt(temporary, target):
+                    result = commit(temporary, target)
+                    if failure == 'truncate':
+                        write(target, b'in')
+                    elif failure == 'missing':
+                        os.rename(target, target + '.gone')
+                    elif failure == 'equal size':
+                        before = os.stat(target)
+                        write(target, b'bad data')
+                        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    else:
+                        worker.cancel()
+                    return result
+
+                with mock.patch.object(worker, '_commit_new', side_effect=corrupt):
+                    worker.run()
+                self.assertEqual(read(source), b'incoming')
+                self.assertEqual(read(dest), b'old')
+                self.assertEqual(worker.result['files'], 0)
+                self.assertEqual(worker.result['retained'], 1)
+                self.assertEqual(worker.result['bytes'], 0)
+                self.assertEqual(worker.cancelled, failure == 'cancel')
+                if failure != 'cancel':
+                    self.assertEqual(worker.issues[0]['kind'], 'error')
+                    self.assertIn('could not be verified', worker.issues[0]['error'])
+                if failure == 'equal size':
+                    self.assertIn('do not match the source', worker.issues[0]['error'])
+                if failure == 'cancel':
+                    self.assertFalse(worker.issues)
+                    self.assertFalse(any(name.startswith('.waypane-backup-cancel') for name in os.listdir(self.target)))
+
+    def test_new_output_is_checked_before_counting_success(self):
+        for event in ('missing', 'truncated', 'swapped'):
+            with self.subTest(event=event):
+                source = os.path.join(self.source, event)
+                write(source, b'12345')
+                worker = self.worker('copy', source)
+                commit = worker._commit_new
+                def change_output(temporary, target):
+                    result = commit(temporary, target)
+                    if event == 'truncated':
+                        write(target, b'12')
+                    else:
+                        os.rename(target, target + '.gone')
+                        if event == 'swapped':
+                            write(target, b'12345')
+                            original = os.stat(source)
+                            os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+                    return result
+                with mock.patch.object(worker, '_commit_new', side_effect=change_output):
+                    worker.run()
+                self.assertEqual(worker.result['files'], 0)
+                self.assertEqual(worker.result['failed'], 1)
+                self.assertEqual(worker.result['bytes'], 0)
+                self.assertEqual(read(source), b'12345')
+                self.assertIsNone(worker.ledger.get(os.path.normcase(source)))
+                target = os.path.join(self.target, event)
+                if event == 'swapped':
+                    self.assertEqual(read(target), b'12345')
+                elif os.name == 'nt':
+                    self.assertFalse(os.path.exists(target))
+
+    def test_short_write_does_not_publish_a_partial_file(self):
+        source = os.path.join(self.source, 'partial')
+        write(source, b'contents')
+        worker = self.worker(source=source)
+        write_stream = worker._write_stream
+        def short_write(path, reader, out, size):
+            with mock.patch.object(out, 'write', return_value=1):
+                return write_stream(path, reader, out, size)
+        with mock.patch.object(worker, '_write_stream', side_effect=short_write):
+            worker.run()
+        self.assertEqual(worker.result['failed'], 1)
+        self.assertIn('only part', worker.issues[0]['error'])
+        self.assertEqual(os.listdir(self.target), [])
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows alternate streams')
+    def test_changed_stream_on_move_is_detected_even_with_same_size_and_time(self):
+        source = os.path.join(self.source, 'stream.exe')
+        write(source, b'contents')
+        write(source + ':extra', b'new')
+        worker = self.worker('move', source)
+        commit = worker._commit_new
+        def changed_stream(temporary, target):
+            result = commit(temporary, target)
+            before = os.stat(target)
+            write(target + ':extra', b'bad')
+            os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return result
+        with mock.patch('resilient_transfer._rename_no_replace', return_value=False), \
+             mock.patch.object(worker, '_commit_new', side_effect=changed_stream):
+            worker.run()
+        self.assertEqual(read(source + ':extra'), b'new')
+        self.assertEqual(worker.result['files'], 0)
+        self.assertIn('could not be verified', worker.issues[0]['error'])
 
     def test_nested_failure_and_conflict_do_not_stop_other_files(self):
         good = os.path.join(self.source, 'nested', 'good')
@@ -335,7 +468,8 @@ class TransferWorkerTests(unittest.TestCase):
             worker.run()
         self.assertEqual(read(source), b'contents')
         self.assertEqual(read(os.path.join(self.target, 'one')), b'contents')
-        self.assertEqual(worker.issues[0]['kind'], 'cleanup')
+        self.assertEqual(worker.issues[0]['kind'], 'error')
+        self.assertEqual(worker.result['files'], 0)
         self.assertIn('could not be verified', worker.issues[0]['error'])
 
     @unittest.skipUnless(os.name == 'nt', 'Windows recovery links')
@@ -671,6 +805,229 @@ class QueueTests(unittest.TestCase):
         os.makedirs(self.dst)
         self.queue = FileOperationQueue()
 
+    def _window(self):
+        settings = SettingsManager(self.root, enable_backup=False)
+        settings.setSetting('cache_recursive_scans', False)
+        settings.setSetting('check_for_updates_on_startup', False)
+        settings.setSetting('default_left_path', self.src)
+        settings.setSetting('default_right_path', self.dst)
+        settings.setPaneLayout('both')
+        window = FileManagerApp(settings)
+        self.addCleanup(window.close)
+        self.queue = window._transfer_queue
+        return window
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows executable replacement')
+    def test_f6_replaces_slideshow_in_filtered_panes(self):
+        source = os.path.join(self.src, 'SlideShow.exe')
+        dest = os.path.join(self.dst, 'SlideShow.exe')
+        write(source, b'A' * (21 * 1024 * 1024))
+        write(dest, b'B' * int(20.7 * 1024 * 1024))
+        write(os.path.join(self.src, 'other.txt'))
+        write(os.path.join(self.dst, 'slide_show.py'))
+        for path, hour, minute in ((source, 12, 4), (dest, 11, 28)):
+            modified = datetime(2026, 12, 18, hour, minute).timestamp()
+            os.utime(path, (modified, modified))
+        window = self._window()
+        window.show()
+        window.activateWindow()
+        QTest.qWait(60)
+        left, right = window._left_panel, window._right_panel
+        for pane, folder, path in ((left, self.src, source), (right, self.dst, dest)):
+            pane.navigateTo(folder)
+            pane.applyFilterState({'filter_text': 'slide'})
+            wait_for(lambda: not pane.sourceModel().isLoading())
+            pane._reselectPaths([path])
+        window._setActivePanel(left)
+        left.activeItemView().setFocus()
+        QTest.qWait(25)
+        prompts = []
+        def review(dialog):
+            prompts.append(dialog.windowTitle())
+            QTimer.singleShot(0, dialog.accept)
+            return QDialog.exec_(dialog)
+        def replace(dialog):
+            prompts.append((dialog._src_labels['size'].text(), dialog._dst_labels['size'].text(),
+                            dialog._btn_overwrite.text(), os.path.getsize(dest)))
+            QTimer.singleShot(0, dialog._btn_overwrite.click)
+            return QDialog.exec_(dialog)
+        with mock.patch('file_manager_app.TransferReviewDialog.exec_', review), \
+             mock.patch('file_operation_queue.ConflictDialog.exec_', replace), \
+             mock.patch.object(QFileDialog, 'getExistingDirectory', return_value=''):
+            QTest.keyClick(left.activeItemView(), Qt.Key_F6)
+            wait_for(lambda: not self.queue.hasActiveWork())
+        self.assertEqual(prompts, ['Review copy', ('21.0 MB  (22,020,096 bytes)',
+                                                  '20.7 MB  (21,705,523 bytes)', 'Replace', 21705523)])
+        self.assertEqual(self.queue.tasks()[0].status, 'completed')
+        self.assertEqual(read(dest), read(source))
+        self.assertEqual(os.stat(dest).st_mtime_ns, os.stat(source).st_mtime_ns)
+        for pane, path in ((left, source), (right, dest)):
+            wait_for(lambda: not pane.sourceModel().isLoading())
+            self.assertEqual(pane.getFilterState()['filter_text'], 'slide')
+            self.assertEqual(pane.selectedPaths(), [path])
+            model = pane.proxyModel()
+            row = next(i for i in range(model.rowCount()) if model.index(i, 0).data() == 'SlideShow.exe')
+            self.assertEqual(model.index(row, 1).data(), '21.0 MB')
+            self.assertIn('12:04', model.index(row, 3).data())
+
+    def test_folder_and_file_policies_are_separate_and_reset_for_next_job(self):
+        self._window()
+        folders = []
+        for folder in ('first', 'second'):
+            folders.append(os.path.join(self.src, folder))
+            write(os.path.join(self.src, folder, 'item'), b'incoming')
+            write(os.path.join(self.dst, folder, 'item'), b'original')
+            write(os.path.join(self.dst, folder, 'other'), b'unrelated')
+        prompts = []
+        def decide(dialog):
+            prompts.append((dialog._conflict_kind, dialog._btn_overwrite.text()))
+            dialog._chk_apply_all.setChecked(True)
+            if len(prompts) == 1:
+                dialog._btn_overwrite.click()
+            else:
+                dialog._btn_keep_both.click()
+            return dialog.result()
+        with mock.patch('file_operation_queue.ConflictDialog.exec_', decide):
+            self.queue.enqueueCopy(folders, self.dst)
+            self.queue.enqueueCopy([folders[0]], self.dst)
+            wait_for(lambda: not self.queue.hasActiveWork())
+        self.assertEqual(prompts, [('folders', 'Merge'), ('files', 'Replace'), ('folders', 'Merge')])
+        self.assertEqual(self.queue.issueCount(), 0)
+        for folder in ('first', 'second'):
+            self.assertEqual(read(os.path.join(self.dst, folder, 'item')), b'original')
+            self.assertEqual(read(os.path.join(self.dst, folder, 'item (1)')), b'incoming')
+            self.assertEqual(read(os.path.join(self.dst, folder, 'other')), b'unrelated')
+        self.assertEqual(read(os.path.join(self.dst, 'first (1)', 'item')), b'incoming')
+
+    def test_keep_both_from_paste_drop_move_and_structure_commands(self):
+        window = self._window()
+        left, right = window._left_panel, window._right_panel
+        left.navigateTo(self.src)
+        right.navigateTo(self.dst)
+        prompts = []
+        def keep_both(dialog):
+            prompts.append((dialog._source_path, dialog._dest_path))
+            dialog._btn_keep_both.click()
+            return dialog.result()
+        with mock.patch('file_operation_queue.ConflictDialog.exec_', keep_both), \
+             mock.patch.object(window, '_reviewTransfer', return_value=True):
+            for route in ('paste', 'drop', 'move', 'structure'):
+                with self.subTest(route=route):
+                    relative = os.path.join('sub', 'match') if route == 'structure' else route
+                    source = os.path.join(self.src, relative)
+                    dest = os.path.join(self.dst, relative)
+                    write(source, b'incoming')
+                    write(dest, b'original')
+                    window._setActivePanel(right if route == 'paste' else left)
+                    if route == 'paste':
+                        with mock.patch.object(window, '_pathsFromOsClipboard', return_value=([source], 'copy')):
+                            window._onPaste()
+                    elif route == 'drop':
+                        window._onDroppedFiles([source], self.dst, False)
+                    elif route == 'move':
+                        with mock.patch.object(left, 'selectedPaths', return_value=[source]):
+                            window._onMoveToOther()
+                    else:
+                        specs = [{'full_path': source, 'relative_path': relative}]
+                        with mock.patch.object(left, 'selectedTransferSpecs', return_value=(specs, '')):
+                            window._onSpecialCopyKeepStructure()
+                    wait_for(lambda: not self.queue.hasActiveWork())
+                    self.assertEqual(prompts.pop(), (source, dest))
+                    self.assertEqual(read(dest), b'original')
+                    self.assertEqual(read(dest + ' (1)'), b'incoming')
+                    self.assertEqual(os.path.exists(source), route in ('paste', 'structure'))
+        self.assertEqual(self.queue.issueCount(), 0)
+
+    def test_change_while_deciding_invalidates_replace(self):
+        window = self._window()
+        source = os.path.join(self.src, 'clash')
+        dest = os.path.join(self.dst, 'clash')
+        write(source, b'incoming')
+        write(dest, b'old')
+        def replace(dialog):
+            write(dest, b'updated by another application')
+            dialog._btn_overwrite.click()
+            return dialog.result()
+        with mock.patch('file_operation_queue.ConflictDialog.exec_', replace):
+            self.queue.enqueueMove([source], self.dst)
+            wait_for(lambda: not self.queue.hasActiveWork())
+        task = self.queue.tasks()[0]
+        self.assertEqual(read(dest), b'updated by another application')
+        self.assertEqual(read(source), b'incoming')
+        self.assertEqual(task.issues[0]['kind'], 'conflict')
+        self.assertTrue(window._transfers_details._issue_dialogs[task.id].isVisible())
+
+    def test_skip_move_in_merged_folder_preserves_source_without_extra_issue(self):
+        self._window()
+        folder = os.path.join(self.src, 'folder')
+        source = os.path.join(folder, 'clash')
+        dest = os.path.join(self.dst, 'folder', 'clash')
+        write(source, b'incoming')
+        write(os.path.join(folder, 'good'), b'other')
+        write(dest, b'old')
+        on_success = mock.Mock()
+        def decide(dialog):
+            button = dialog._btn_overwrite if dialog._conflict_kind == 'folders' else dialog._btn_skip
+            button.click()
+            return dialog.result()
+        with mock.patch('file_operation_queue.ConflictDialog.exec_', decide):
+            self.queue.enqueueMove([folder], self.dst, on_success=on_success)
+            wait_for(lambda: not self.queue.hasActiveWork())
+        task = self.queue.tasks()[0]
+        self.assertEqual(task.status, STATUS_PARTIAL)
+        self.assertEqual(task.transfer_result['skipped'], 1)
+        self.assertEqual(task.transfer_result['moved'], 1)
+        self.assertFalse(task.issues)
+        on_success.assert_not_called()
+        self.assertEqual(read(source), b'incoming')
+        self.assertEqual(read(dest), b'old')
+        self.assertEqual(read(os.path.join(self.dst, 'folder', 'good')), b'other')
+
+    def test_cancel_while_prompting_wakes_worker_and_releases_queue(self):
+        self._window()
+        source = os.path.join(self.src, 'clash')
+        dest = os.path.join(self.dst, 'clash')
+        write(source, b'new')
+        write(dest, b'old')
+        following = os.path.join(self.src, 'following')
+        write(following)
+        def cancel(dialog):
+            QTimer.singleShot(0, self.queue.cancelActive)
+            return QDialog.exec_(dialog)
+        with mock.patch('file_operation_queue.ConflictDialog.exec_', cancel):
+            self.queue.enqueueMove([source], self.dst)
+            self.queue.enqueueCopy([following], self.dst)
+            wait_for(lambda: not self.queue.hasActiveWork())
+        first, second = self.queue.tasks()
+        self.assertEqual(first.status, STATUS_CANCELLED)
+        self.assertFalse(first.waiting_for_decision)
+        self.assertEqual(second.status, 'completed')
+        self.assertEqual(read(source), b'new')
+        self.assertEqual(read(dest), b'old')
+
+    def test_failure_shows_paths_explanation_and_ready_retry(self):
+        window = self._window()
+        source = os.path.join(self.src, 'data.bin')
+        dest = os.path.join(self.dst, 'data.bin')
+        write(source)
+        with mock.patch.object(ResilientTransferWorker, '_commit_new', side_effect=OSError('disk full')):
+            self.queue.enqueueCopy([source], self.dst)
+            wait_for(lambda: not self.queue.hasActiveWork())
+        task = self.queue.tasks()[0]
+        self.assertEqual(task.status, 'failed')
+        self.assertNotIn('Completed', task.message)
+        self.assertFalse(os.path.exists(dest))
+        dialog = window._transfers_details._issue_dialogs[task.id]
+        self.assertTrue(dialog.isVisible())
+        detail = dialog._detail.toPlainText()
+        for text in (source, dest, 'The drive is full.'):
+            self.assertIn(text, detail)
+        self.assertTrue(dialog._action_buttons['retry'].isEnabled())
+        dialog._action_buttons['retry'].click()
+        wait_for(lambda: not self.queue.hasActiveWork())
+        self.assertEqual(self.queue.issueCount(), 0)
+        self.assertEqual(read(dest), read(source))
+
     def test_conflict_does_not_block_next_job_and_can_be_resolved(self):
         conflict = os.path.join(self.src, 'clash')
         other = os.path.join(self.src, 'other')
@@ -802,7 +1159,7 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(owner._clipboard_mode, 'copy')
         clipboard.clear.assert_not_called()
 
-    def test_main_window_keeps_queue_running_without_warning_dialog(self):
+    def test_main_window_asks_before_continuing_to_next_job(self):
         first = os.path.join(self.src, 'clash')
         second = os.path.join(self.src, 'next')
         write(first, b'new')
@@ -812,14 +1169,23 @@ class QueueTests(unittest.TestCase):
         settings.setSetting('cache_recursive_scans', False)
         window = FileManagerApp(settings)
         self.addCleanup(window.close)
-        with mock.patch('file_manager_app.QMessageBox.warning') as warning:
+        prompts = []
+        def skip(dialog):
+            prompts.append(dialog._source_path)
+            self.assertTrue(window._transfer_queue.activeTask().waiting_for_decision)
+            self.assertFalse(os.path.exists(os.path.join(self.dst, 'next')))
+            dialog._btn_skip.click()
+            return dialog.result()
+        with mock.patch('file_operation_queue.ConflictDialog.exec_', skip):
             window._transfer_queue.enqueueCopy([first], self.dst)
             window._transfer_queue.enqueueCopy([second], self.dst)
             wait_for(lambda: not window._transfer_queue.hasActiveWork())
-            warning.assert_not_called()
+        self.assertEqual(prompts, [first])
+        self.assertEqual(read(os.path.join(self.dst, 'clash')), b'old')
         self.assertEqual(read(os.path.join(self.dst, 'next')), b'next')
-        self.assertEqual(window._transfer_queue.issueCount(), 1)
-        self.assertFalse(window._transfers_bar.isHidden())
+        self.assertEqual(window._transfer_queue.issueCount(), 0)
+        self.assertEqual(window._transfer_queue.tasks()[0].status, 'skipped')
+        self.assertTrue(window._transfers_bar.isHidden())
 
 
 class SizeTests(unittest.TestCase):

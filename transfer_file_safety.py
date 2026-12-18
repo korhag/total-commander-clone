@@ -10,6 +10,22 @@ class DestinationChanged(OSError):
     pass
 
 
+class VerificationFailed(OSError):
+    """The published output demonstrably differs from the staged copy."""
+
+
+def set_aside_unverified(destination, staged_stat):
+    """Keep an altered file for recovery without moving another app's file."""
+    if os.name != 'nt' or not staged_stat.st_ino or not os.path.lexists(destination):
+        return None
+    with LockedFile(destination, delete=True, read=False) as output:
+        if not os.path.samestat(staged_stat, os.lstat(destination)):
+            return None
+        recovery = unique_backup(destination)
+        output.rename(recovery)
+        return recovery
+
+
 class DestinationSnapshot(NamedTuple):
     identity: object
     change: object
@@ -21,9 +37,10 @@ class RecoveryRequired(OSError):
         super().__init__(f'{message} The previous destination is at: {backup}')
 
 
-def replace_with_backup(temporary, destination, expected, signature, commit_new):
+def replace_with_backup(temporary, destination, expected, signature, commit_new, *, verify=None):
     """Lock and rename the exact reviewed file, then publish without overwrite.
 
+    Verification runs while the original is still locked and recoverable.
     Return the backup path if it could not be removed. If rollback cannot be
     completed, raise RecoveryRequired and leave the backup untouched.
     """
@@ -43,11 +60,13 @@ def replace_with_backup(temporary, destination, expected, signature, commit_new)
                 raise DestinationChanged('Destination changed while the replacement was prepared.')
             if not commit_new(temporary, destination):
                 raise DestinationChanged('Another item appeared at the destination.')
+            if verify:
+                verify()
         except BaseException as error:
             try:
                 locked.rename(destination)
             except (OSError, ValueError, NotImplementedError) as rollback:
-                raise RecoveryRequired(backup, f'Could not restore the previous destination: {rollback}') from error
+                raise RecoveryRequired(backup, f'{error} Could not restore the previous destination: {rollback}') from error
             raise
         try:
             if signature(backup) != moved:

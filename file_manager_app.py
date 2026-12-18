@@ -1988,16 +1988,20 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
 
         self.centralWidget().layout().addWidget(self._transfers_bar)
 
-    def _showTransfersDetails(self):
+    def _transferDetails(self):
         if self._transfers_details is None:
             self._transfers_details = TransfersDetailsDialog(
                 self._transfer_queue, self
             )
-        else:
+        return self._transfers_details
+
+    def _showTransfersDetails(self):
+        if self._transfers_details is not None:
             self._transfers_details._rebuildRows()
-        self._transfers_details.show()
-        self._transfers_details.raise_()
-        self._transfers_details.activateWindow()
+        dialog = self._transferDetails()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     def _onTransferTaskAdded(self, task):
         self._transfers_bar.updateFromQueue(self._transfer_queue)
@@ -2021,6 +2025,8 @@ class FileManagerApp(QMainWindow, FieldEditorMixin):
             # actual filesystem state instead of assuming every source moved.
             self._refreshBothPanels()
             self._showStatus(message, timeout=0 if task.issues else 5000)
+            if task.issues and task.operation in ('copy', 'move') and not self._closing:
+                self._transferDetails()._showIssues(task.id)
             return
         if not success:
             self._refreshBothPanels()
